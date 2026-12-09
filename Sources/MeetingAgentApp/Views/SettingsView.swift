@@ -129,11 +129,13 @@ struct SettingsView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("系统与模型设置")
+                    Text("axis-meeting 系统与模型设置")
                         .font(.headline)
                     Text("所有更改实时自动保存 · 支持本地 127.0.0.1:1234 / 云端 API / 离线 MLX 随时切换")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
 
                 Spacer()
@@ -230,8 +232,7 @@ struct SettingsView: View {
             ) {
                 LazyVGrid(
                     columns: [
-                        GridItem(.flexible(), spacing: 10),
-                        GridItem(.flexible(), spacing: 10)
+                        GridItem(.adaptive(minimum: 235), spacing: 10)
                     ],
                     spacing: 10
                 ) {
@@ -311,7 +312,8 @@ struct SettingsView: View {
                     Text(title)
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.primary)
-                        .lineLimit(1)
+                        .lineLimit(2)
+                        .minimumScaleFactor(0.9)
                     Spacer(minLength: 4)
                     Text(badge)
                         .font(.system(size: 10, weight: .semibold))
@@ -767,7 +769,7 @@ struct SettingsView: View {
                             }
                         }
                         .labelsHidden()
-                        .frame(maxWidth: 380, alignment: .leading)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                         .onChange(of: viewModel.settings.transcriptionBackend) { _, _ in
                             viewModel.saveSettings()
                         }
@@ -855,38 +857,80 @@ struct SettingsView: View {
 
                         Divider()
 
-                        HStack(spacing: 8) {
-                            Button {
-                                viewModel.downloadFluidAudioModelsViaHFD()
-                            } label: {
-                                Label(
-                                    downloads.isDownloadingASR ? "hfd 多线程下载中..." : "一键高速下载语音模型 (hfd)",
-                                    systemImage: "arrow.down.circle.fill"
-                                )
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .disabled(downloads.isDownloadingASR)
+                        ViewThatFits(in: .horizontal) {
+                            HStack(spacing: 8) {
+                                Button {
+                                    viewModel.downloadFluidAudioModelsViaHFD()
+                                } label: {
+                                    Label(
+                                        downloads.isDownloadingASR ? "hfd 多线程下载中..." : "一键高速下载语音模型 (hfd)",
+                                        systemImage: "arrow.down.circle.fill"
+                                    )
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .disabled(downloads.isDownloadingASR)
 
-                            if downloads.isDownloadingASR {
-                                Button("取消下载") {
-                                    downloads.cancelASRDownload()
+                                if downloads.isDownloadingASR {
+                                    Button("取消下载") {
+                                        downloads.cancelASRDownload()
+                                    }
+                                    .buttonStyle(.bordered)
+                                }
+
+                                Spacer()
+
+                                Button("指定本地目录...") {
+                                    viewModel.chooseCustomSenseVoiceDirectory()
+                                }
+                                .buttonStyle(.bordered)
+
+                                Button {
+                                    viewModel.refreshFluidAudioStatus()
+                                } label: {
+                                    Label("刷新状态", systemImage: "arrow.clockwise")
                                 }
                                 .buttonStyle(.bordered)
                             }
 
-                            Spacer()
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack(spacing: 8) {
+                                    Button {
+                                        viewModel.downloadFluidAudioModelsViaHFD()
+                                    } label: {
+                                        Label(
+                                            downloads.isDownloadingASR ? "hfd 下载中..." : "一键高速下载 (hfd)",
+                                            systemImage: "arrow.down.circle.fill"
+                                        )
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .controlSize(.small)
+                                    .disabled(downloads.isDownloadingASR)
 
-                            Button("指定本地目录...") {
-                                viewModel.chooseCustomSenseVoiceDirectory()
-                            }
-                            .buttonStyle(.bordered)
+                                    if downloads.isDownloadingASR {
+                                        Button("取消") {
+                                            downloads.cancelASRDownload()
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.small)
+                                    }
+                                }
 
-                            Button {
-                                viewModel.refreshFluidAudioStatus()
-                            } label: {
-                                Label("刷新状态", systemImage: "arrow.clockwise")
+                                HStack(spacing: 8) {
+                                    Button("指定本地目录...") {
+                                        viewModel.chooseCustomSenseVoiceDirectory()
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+
+                                    Button {
+                                        viewModel.refreshFluidAudioStatus()
+                                    } label: {
+                                        Label("刷新状态", systemImage: "arrow.clockwise")
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                }
                             }
-                            .buttonStyle(.bordered)
                         }
 
                         if !downloads.asrDownloadStatus.isEmpty {
@@ -1017,6 +1061,14 @@ struct SettingsView: View {
 
             Spacer()
 
+            Button("安装与权限向导...") {
+                onClose?()
+                DispatchQueue.main.async {
+                    viewModel.showOnboardingSheet = true
+                }
+            }
+            .buttonStyle(.bordered)
+
             if let onClose {
                 Button("完成") {
                     viewModel.saveSettings()
@@ -1076,7 +1128,7 @@ struct SettingsView: View {
                 .font(.caption2)
                 .foregroundStyle(.tertiary)
         }
-        .frame(width: 112, alignment: .leading)
+        .frame(width: 104, alignment: .leading)
     }
 
     private func settingToggleRow(

@@ -6,14 +6,17 @@ struct MeetingAgentApp: App {
     @StateObject private var viewModel = AppViewModel()
 
     var body: some Scene {
-        WindowGroup("MeetingAgent — 纯原生离线会议纪要") {
+        WindowGroup("axis-meeting — 原生实时转录与智能会议纪要") {
             MainWorkspaceView()
                 .environmentObject(viewModel)
                 .environmentObject(viewModel.playback)
                 .environmentObject(viewModel.downloads)
-                .frame(minWidth: 1120, minHeight: 680)
+                .frame(
+                    minWidth: viewModel.isMiniWindowMode ? 350 : 680,
+                    minHeight: viewModel.isMiniWindowMode ? 280 : 500
+                )
         }
-        .defaultSize(width: 1380, height: 820)
+        .defaultSize(width: 1180, height: 760)
         .commands {
             CommandMenu("会议操作") {
                 Button(viewModel.isRecording ? "停止录音" : "开始录音") {
@@ -84,6 +87,17 @@ struct MeetingAgentApp: App {
                     viewModel.inspectorTab = .agentChat
                 }
                 .keyboardShortcut("3", modifiers: [.command])
+
+                Divider()
+
+                Button("切换极简悬浮录音窗") {
+                    viewModel.toggleMiniWindowMode()
+                }
+                .keyboardShortcut("m", modifiers: [.command, .shift])
+
+                Button("打开环境与权限向导...") {
+                    viewModel.showOnboardingSheet = true
+                }
             }
         }
 
@@ -92,7 +106,7 @@ struct MeetingAgentApp: App {
                 .environmentObject(viewModel)
                 .environmentObject(viewModel.playback)
                 .environmentObject(viewModel.downloads)
-                .frame(minWidth: 720, idealWidth: 740, minHeight: 580, idealHeight: 610)
+                .frame(minWidth: 580, idealWidth: 720, minHeight: 480, idealHeight: 600)
         }
 
         MenuBarExtra {
@@ -110,7 +124,7 @@ struct MeetingAgentApp: App {
     }
 
     private var menuBarTitle: String {
-        guard viewModel.isRecording else { return "MeetingAgent" }
+        guard viewModel.isRecording else { return "axis-meeting" }
         return viewModel.isRecordingPaused ? "已暂停" : "录音中"
     }
 

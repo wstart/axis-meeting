@@ -4,12 +4,12 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 DERIVED_DIR="$ROOT_DIR/DerivedData"
 DIST_DIR="$ROOT_DIR/dist"
-APP_BUNDLE="$DIST_DIR/MeetingAgent.app"
+APP_BUNDLE="$DIST_DIR/axis-meeting.app"
 CONFIG="${1:-Debug}"
 
-echo "[1/3] 使用 xcodebuild 编译 MeetingAgent (${CONFIG}，自动编译 MLX Metal Shaders)..."
+echo "[1/3] 使用 xcodebuild 编译 axis-meeting (${CONFIG}，自动编译 MLX Metal Shaders)..."
 xcodebuild \
-  -scheme MeetingAgent \
+  -scheme axis-meeting \
   -destination 'platform=macOS,arch=arm64' \
   -configuration "$CONFIG" \
   -derivedDataPath "$DERIVED_DIR" \
@@ -17,7 +17,7 @@ xcodebuild \
   build
 
 PRODUCTS_DIR="$DERIVED_DIR/Build/Products/$CONFIG"
-BIN_PATH="$PRODUCTS_DIR/MeetingAgent"
+BIN_PATH="$PRODUCTS_DIR/axis-meeting"
 if [[ ! -x "$BIN_PATH" ]]; then
   echo "错误：未找到编译产物 $BIN_PATH" >&2
   exit 1
@@ -27,7 +27,7 @@ echo "[2/3] 组装原生 macOS .app Bundle..."
 rm -rf "$APP_BUNDLE"
 mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources" "$APP_BUNDLE/Contents/Frameworks"
 
-cp "$BIN_PATH" "$APP_BUNDLE/Contents/MacOS/MeetingAgent"
+cp "$BIN_PATH" "$APP_BUNDLE/Contents/MacOS/axis-meeting"
 cp "$ROOT_DIR/Info.plist" "$APP_BUNDLE/Contents/Info.plist"
 if [[ -f "$ROOT_DIR/Assets/AppIcon.icns" ]]; then
   cp "$ROOT_DIR/Assets/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"

@@ -81,7 +81,7 @@ public enum AudioCaptureError: Error, LocalizedError {
         switch self {
         case .alreadyRecording: return "当前已在录音中"
         case .notRecording: return "当前未在录音"
-        case .microphonePermissionDenied: return "麦克风权限未授权，请在「系统设置 → 隐私与安全性 → 麦克风」中允许 MeetingAgent"
+        case .microphonePermissionDenied: return "麦克风权限未授权，请在「系统设置 → 隐私与安全性 → 麦克风」中允许 axis-meeting"
         case .processTapFailed(let status): return "创建 Core Audio Process Tap 失败（OSStatus: \(status)）"
         case .aggregateDeviceFailed(let status): return "创建聚合音频设备失败（OSStatus: \(status)）"
         case .ioProcFailed(let status): return "启动系统音频 IO 回调失败（OSStatus: \(status)）"
@@ -89,15 +89,20 @@ public enum AudioCaptureError: Error, LocalizedError {
     }
 }
 
-/// 准实时字幕滚动切块缓冲器（16kHz Mono Float32，最多保留 6 秒 = 96,000 个采样）：
-/// - 当缓冲时长 ≥ 4.0 秒且最近 300ms RMS < 0.008（说话停顿），或缓冲达到 6.0 秒上限时触发检查
-/// - 若整块峰值 RMS ≥ 0.005，则输出 `LiveAudioChunk` 并清空缓冲；若为静音则直接清空缓冲以恒定内存上限
+/// 准实时字幕滚动切块缓冲器（16kHz Mono Float32，最多保留 4.0 秒 = 64,000 个采样）：
+/// - 短句尾音自动 Flush：有效人声 ≥ 0.4s（6,400 采样）且末尾连续静音 ≥ 550ms（8,800 采样）时立即切块
+/// - 常规停顿切块：缓冲 ≥ 1.4s（22,400 采样）且最近 220ms（3,520 采样）RMS < 0.008，或达到 4.0s 上限时切块
+/// - 纯静音丢弃：若整段无有效人声（`speechSamplesInBuffer == 0`）且缓冲达到 2.0s（32,000 采样），直接丢弃静音并推进起点时间戳
 final class LiveChunkRollingBuffer: @unchecked Sendable {
     static let sampleRate: Double = AudioFileLoader.targetSampleRate
-    static let minChunkSamples: Int = 64_000     // 4.0s @ 16kHz
-    static let maxChunkSamples: Int = 96_000     // 6.0s @ 16kHz
-    static let tailSilenceSamples: Int = 4_800   // 300ms @ 16kHz
-    static let stepSamples: Int = 1_600          // 100ms 步进检查边界
+    static let minChunkSamples: Int = 22_400                  // 1.4s @ 16kHz
+    static let maxChunkSamples: Int = 64_000                  // 4.0s @ 16kHz
+    static let tailSilenceSamples: Int = 3_520                // 220ms @ 16kHz
+    static let stepSamples: Int = 1_600                       // 100ms 步进检查边界
+    static let shortSpeechMinSamples: Int = 6_400             // 0.4s 有效人声 @ 16kHz
+    static let shortSpeechTrailingSilenceSamples: Int = 8_800 // 550ms 连续静音 @ 16kHz
+    static let pureSilenceDiscardSamples: Int = 32_000        // 2.0s 纯静音丢弃 @ 16kHz
+    static let flushMinSamples: Int = 4_000                   // 0.25s 尾音强制提取下限 @ 16kHz
     static let tailSilenceRMSThreshold: Float = 0.008
     static let chunkPeakRMSThreshold: Float = 0.005
 
@@ -106,6 +111,8 @@ final class LiveChunkRollingBuffer: @unchecked Sendable {
     private var buffer: [Float] = []
     private var chunkStartFrame: Int = 0
     private var totalAcceptedFrames: Int = 0
+    private var speechSamplesInBuffer: Int = 0
+    private var trailingSilenceSamples: Int = 0
 
     init(source: AudioTrackSource) {
         self.source = source
@@ -123,16 +130,33 @@ final class LiveChunkRollingBuffer: @unchecked Sendable {
         while offset < incoming.count {
             let remainingCapacity = Self.maxChunkSamples - buffer.count
             let sliceCount = min(Self.stepSamples, min(remainingCapacity, incoming.count - offset))
+            let sliceStartInBuffer = buffer.count
             buffer.append(contentsOf: incoming[offset..<(offset + sliceCount)])
             totalAcceptedFrames += sliceCount
             offset += sliceCount
 
-            let currentCount = buffer.count
-            guard currentCount >= Self.minChunkSamples else { continue }
+            let sliceRMS = Self.computeRangeRMS(buffer, start: sliceStartInBuffer, end: buffer.count)
+            if sliceRMS >= Self.tailSilenceRMSThreshold {
+                speechSamplesInBuffer += sliceCount
+                trailingSilenceSamples = 0
+            } else {
+                trailingSilenceSamples += sliceCount
+            }
 
+            let currentCount = buffer.count
+
+            // 整段纯静音积压达 2.0s 时直接丢弃并推进起点，防止延迟首字时间戳
+            if speechSamplesInBuffer == 0 && currentCount >= Self.pureSilenceDiscardSamples {
+                clearCurrentBufferLocked()
+                continue
+            }
+
+            let hitShortUtterance = speechSamplesInBuffer >= Self.shortSpeechMinSamples
+                && trailingSilenceSamples >= Self.shortSpeechTrailingSilenceSamples
             let hitMaxCap = currentCount >= Self.maxChunkSamples
+
             let hitPause: Bool
-            if hitMaxCap {
+            if hitMaxCap || hitShortUtterance || currentCount < Self.minChunkSamples || speechSamplesInBuffer == 0 {
                 hitPause = false
             } else {
                 let tailStart = max(0, currentCount - Self.tailSilenceSamples)
@@ -140,7 +164,7 @@ final class LiveChunkRollingBuffer: @unchecked Sendable {
                 hitPause = tailRMS < Self.tailSilenceRMSThreshold
             }
 
-            if hitMaxCap || hitPause {
+            if hitMaxCap || hitShortUtterance || hitPause {
                 let peakRMS = Self.computePeakFrameRMS(buffer, frameSize: Self.stepSamples)
                 if peakRMS >= Self.chunkPeakRMSThreshold {
                     let startSec = Double(chunkStartFrame) / Self.sampleRate
@@ -154,12 +178,40 @@ final class LiveChunkRollingBuffer: @unchecked Sendable {
                         )
                     )
                 }
-                buffer.removeAll(keepingCapacity: true)
-                chunkStartFrame = totalAcceptedFrames
+                clearCurrentBufferLocked()
             }
         }
 
         return readyChunks
+    }
+
+    func flushRemaining() -> LiveAudioChunk? {
+        lock.lock()
+        defer { lock.unlock() }
+        defer { clearCurrentBufferLocked() }
+
+        guard buffer.count >= Self.flushMinSamples else {
+            return nil
+        }
+        let peakRMS = Self.computePeakFrameRMS(buffer, frameSize: Self.stepSamples)
+        guard peakRMS >= Self.chunkPeakRMSThreshold else {
+            return nil
+        }
+        let startSec = Double(chunkStartFrame) / Self.sampleRate
+        let endSec = Double(totalAcceptedFrames) / Self.sampleRate
+        return LiveAudioChunk(
+            samples: buffer,
+            startTime: startSec,
+            endTime: endSec,
+            source: source
+        )
+    }
+
+    private func clearCurrentBufferLocked() {
+        buffer.removeAll(keepingCapacity: true)
+        chunkStartFrame = totalAcceptedFrames
+        speechSamplesInBuffer = 0
+        trailingSilenceSamples = 0
     }
 
     func reset() {
@@ -168,6 +220,8 @@ final class LiveChunkRollingBuffer: @unchecked Sendable {
         buffer.reserveCapacity(Self.maxChunkSamples)
         chunkStartFrame = 0
         totalAcceptedFrames = 0
+        speechSamplesInBuffer = 0
+        trailingSilenceSamples = 0
         lock.unlock()
     }
 
@@ -227,10 +281,10 @@ public final class AudioCaptureManager: @unchecked Sendable {
     private var micWriter: StreamingWAVWriter?
     private var systemWriter: StreamingWAVWriter?
 
-    // Live Subtitle Rolling Chunk Buffers (<= 6s each)
+    // Live Subtitle Rolling Chunk Buffers (<= 4.0s each)
     private let micChunkBuffer = LiveChunkRollingBuffer(source: .microphone)
     private let systemChunkBuffer = LiveChunkRollingBuffer(source: .systemAudio)
-    private let liveChunkCallbackQueue = DispatchQueue(label: "com.meetingagent.livechunk.callback", qos: .utility)
+    private let liveChunkCallbackQueue = DispatchQueue(label: "com.axis.meeting.livechunk.callback", qos: .utility)
 
     // Microphone
     private var audioEngine: AVAudioEngine?
@@ -239,7 +293,7 @@ public final class AudioCaptureManager: @unchecked Sendable {
     private var tapID: AudioObjectID = AudioObjectID(kAudioObjectUnknown)
     private var aggregateDeviceID: AudioObjectID = AudioObjectID(kAudioObjectUnknown)
     private var ioProcID: AudioDeviceIOProcID?
-    private let systemTapQueue = DispatchQueue(label: "com.meetingagent.systemtap", qos: .userInitiated)
+    private let systemTapQueue = DispatchQueue(label: "com.axis.meeting.systemtap", qos: .userInitiated)
     private var systemSampleRate: Double = 48_000
     private var systemChannels: Int = 1
 
@@ -341,13 +395,18 @@ public final class AudioCaptureManager: @unchecked Sendable {
     }
 
     public func pauseRecording() throws {
-        try stateLock.withLock {
+        let handler: LiveChunkHandler? = try stateLock.withLock {
             guard isRecording else {
                 throw AudioCaptureError.notRecording
             }
-            guard !isPaused else { return }
+            guard !isPaused else { return nil }
             isPaused = true
             pauseStartDate = Date()
+            return liveChunkHandler
+        }
+
+        if let handler {
+            flushRemainingLiveChunks(using: handler)
         }
     }
 
@@ -384,7 +443,8 @@ public final class AudioCaptureManager: @unchecked Sendable {
             micWriter: StreamingWAVWriter?,
             sysWriter: StreamingWAVWriter?,
             writtenMicURL: URL?,
-            writtenSysURL: URL?
+            writtenSysURL: URL?,
+            liveChunkHandler: LiveChunkHandler?
         ) = try stateLock.withLock {
             guard isRecording else {
                 throw AudioCaptureError.notRecording
@@ -396,12 +456,18 @@ public final class AudioCaptureManager: @unchecked Sendable {
                 micWriter,
                 systemWriter,
                 activeMicFileURL,
-                activeSystemFileURL
+                activeSystemFileURL,
+                liveChunkHandler
             )
         }
 
         // 1. 停止硬件采集与轮询定时器，确保后续无新采样写入
         stopHardwareAndTimer()
+
+        // 1.5 提取缓冲区残余尾音并投递，确保停止录音前最后一句话不丢失
+        if let handler = stopContext.liveChunkHandler {
+            flushRemainingLiveChunks(using: handler)
+        }
 
         // 2. 同步等待流式写入队列落盘并释放句柄，再提取最终统计值
         stopContext.micWriter?.close()
@@ -538,6 +604,16 @@ public final class AudioCaptureManager: @unchecked Sendable {
         }
     }
 
+    private func flushRemainingLiveChunks(using handler: @escaping LiveChunkHandler) {
+        let remaining = [micChunkBuffer.flushRemaining(), systemChunkBuffer.flushRemaining()].compactMap { $0 }
+        guard !remaining.isEmpty else { return }
+        liveChunkCallbackQueue.async {
+            for chunk in remaining {
+                handler(chunk)
+            }
+        }
+    }
+
     // MARK: - Microphone Capture (AVAudioEngine — Stateless Direct PCM Extraction)
 
     private func startMicrophoneCapture() throws {
@@ -635,7 +711,7 @@ public final class AudioCaptureManager: @unchecked Sendable {
 
     private func startSystemAudioProcessTap() throws {
         let tapDescription = CATapDescription(monoGlobalTapButExcludeProcesses: [])
-        tapDescription.name = "MeetingAgent System Audio Tap"
+        tapDescription.name = "axis-meeting System Audio Tap"
         tapDescription.uuid = UUID()
         tapDescription.isPrivate = true
         tapDescription.muteBehavior = .unmuted
@@ -664,9 +740,9 @@ public final class AudioCaptureManager: @unchecked Sendable {
             }
         }
 
-        let aggregateUID = "com.meetingagent.tap.aggregate.\(UUID().uuidString)"
+        let aggregateUID = "com.axis.meeting.tap.aggregate.\(UUID().uuidString)"
         var aggregateDict: [String: Any] = [
-            kAudioAggregateDeviceNameKey as String: "MeetingAgent System Tap Aggregate",
+            kAudioAggregateDeviceNameKey as String: "axis-meeting System Tap Aggregate",
             kAudioAggregateDeviceUIDKey as String: aggregateUID,
             kAudioAggregateDeviceIsPrivateKey as String: true,
             kAudioAggregateDeviceIsStackedKey as String: false,

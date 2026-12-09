@@ -599,3 +599,44 @@ private actor MockLLMEngine: LLMEngine {
     let anthropicThinkSSE = #"{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"思考B"}}"#
     #expect(CompatibleAPILLMEngine.parseSSEStreamPiece(anthropicThinkSSE, style: .anthropicCompatible).thinkingDelta == "思考B")
 }
+
+// MARK: - 9. axis-meeting v1.0.0 Low-Latency Live VAD Buffer & Brand Migration Tests (纯合成波形，零麦克风)
+
+@Test func liveChunkRollingBufferFlushesShortPhrasesLowLatencyPausesAndTail() throws {
+    let buffer = LiveChunkRollingBuffer(source: .microphone)
+    let sr = 16_000
+
+    // 1) 前置 2.2s 纯静音应自动丢弃并推进时间戳起点，不阻塞后续首字时间
+    let leadingSilence = [Float](repeating: 0, count: Int(Double(sr) * 2.2))
+    let silenceChunks = buffer.append(leadingSilence)
+    #expect(silenceChunks.isEmpty)
+
+    // 2) 0.5s 短句语音（如“好的”）+ 0.6s 停顿静音（总长 1.1s < 1.4s）应触发短句尾音自动 Flush！
+    let shortSpeech = (0..<Int(Double(sr) * 0.5)).map { i in
+        0.18 * sin(2 * Float.pi * 440 * Float(i) / Float(sr))
+    }
+    let shortPause = [Float](repeating: 0, count: Int(Double(sr) * 0.6))
+    let shortUtteranceChunks = buffer.append(shortSpeech + shortPause)
+    #expect(shortUtteranceChunks.count == 1)
+    #expect(shortUtteranceChunks[0].startTime >= 1.9) // 纯静音丢弃后起点已推进至 ~2.0s
+
+    // 3) 停止录音前剩余 0.45s 尾音（无后续静音），调用 flushRemaining() 绝不丢句
+    let tailSpeech = (0..<Int(Double(sr) * 0.45)).map { i in
+        0.20 * sin(2 * Float.pi * 520 * Float(i) / Float(sr))
+    }
+    _ = buffer.append(tailSpeech)
+    let flushedTail = buffer.flushRemaining()
+    #expect(flushedTail != nil)
+    #expect((flushedTail?.samples.count ?? 0) >= 4_000)
+
+    // 4) 品牌与旧版 JSON 配置向后兼容解码验证
+    #expect(MeetingAgentCoreVersion.appName == "axis-meeting")
+    #expect(MeetingAgentCoreVersion.current == "1.0.0")
+
+    let legacySettingsJSON = """
+    {"llmBackend":"anthropic_api","apiBaseURL":"http://127.0.0.1:1234","apiModelName":"axis_model"}
+    """.data(using: .utf8)!
+    let decodedLegacy = try JSONDecoder().decode(AppSettings.self, from: legacySettingsJSON)
+    #expect(decodedLegacy.apiModelName == "axis_model")
+    #expect(decodedLegacy.hasCompletedOnboarding == false)
+}

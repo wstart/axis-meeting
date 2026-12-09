@@ -265,6 +265,24 @@ public actor FluidAudioEngine: TranscriptionEngine {
         return TranscriptPostProcessor.mergeSortedSegments(finalSegments)
     }
 
+    /// 静默预热本地 SenseVoiceSmall FP16 模型到 ANE/CoreML，消除首次实时字幕冷启动卡顿（绝不触发网络下载）
+    public func prewarmSenseVoiceIfAvailable() {
+        guard senseVoice == nil else { return }
+        let localDir = Self.resolveDirectory(
+            custom: customSenseVoicePath,
+            fallback: Self.defaultSenseVoiceDirectory()
+        )
+        guard SenseVoiceModels.modelsExist(at: localDir, precision: .fp16) else {
+            return
+        }
+        do {
+            let loaded = try SenseVoiceModels.load(from: localDir, precision: .fp16)
+            senseVoice = SenseVoiceManager(models: loaded)
+        } catch {
+            // 预热失败时静默忽略，不打断主流程
+        }
+    }
+
     /// 会中准实时短音频块轻量转写（仅当本地 SenseVoice FP16 模型已就绪时零联网加载，避免录音期间阻塞下载）
     public func transcribeLiveSamples(
         _ samples: [Float],
@@ -273,7 +291,7 @@ public actor FluidAudioEngine: TranscriptionEngine {
         source: AudioTrackSource,
         speakerID: String
     ) async throws -> TranscriptSegment? {
-        guard samples.count >= 4800, AudioFileLoader.computeRMS(samples) >= 0.004 else {
+        guard samples.count >= 3_600, AudioFileLoader.computeRMS(samples) >= 0.0038 else {
             return nil
         }
 
@@ -294,7 +312,7 @@ public actor FluidAudioEngine: TranscriptionEngine {
         }
 
         let result = try await manager.transcribeDetailed(audio: samples)
-        let cleaned = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleaned = Self.cleanSenseVoiceOutput(result.text)
         guard !cleaned.isEmpty else {
             return nil
         }
@@ -306,6 +324,12 @@ public actor FluidAudioEngine: TranscriptionEngine {
             text: cleaned,
             source: source
         )
+    }
+
+    private static func cleanSenseVoiceOutput(_ text: String) -> String {
+        text
+            .replacingOccurrences(of: #"<\|[^|]+\|>"#, with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     public func unload() {

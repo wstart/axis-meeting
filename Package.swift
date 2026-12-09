@@ -2,13 +2,13 @@
 import PackageDescription
 
 let package = Package(
-    name: "MeetingAgent",
+    name: "axis-meeting",
     platforms: [
         .macOS(.v15)
     ],
     products: [
         .library(name: "MeetingAgentCore", targets: ["MeetingAgentCore"]),
-        .executable(name: "MeetingAgent", targets: ["MeetingAgentApp"])
+        .executable(name: "axis-meeting", targets: ["MeetingAgentApp"])
     ],
     dependencies: [
         .package(url: "https://github.com/ml-explore/mlx-swift", exact: "0.31.4"),

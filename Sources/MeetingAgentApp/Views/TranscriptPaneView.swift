@@ -134,18 +134,20 @@ struct TranscriptPaneView: View {
                     }
                 }
 
-            HStack(spacing: 10) {
-                Label(record.createdAt.formatted(date: .abbreviated, time: .shortened), systemImage: "calendar")
-                Label(TranscriptSegment.formatTime(record.duration), systemImage: "clock")
-                Label("\(record.segments.count) 段", systemImage: "text.bubble")
-                if record.segments.contains(where: \.isStarred) {
-                    Label("\(record.segments.filter(\.isStarred).count) 标星", systemImage: "star.fill")
-                        .foregroundStyle(.orange)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 10) {
+                    Label(record.createdAt.formatted(date: .abbreviated, time: .shortened), systemImage: "calendar")
+                    Label(TranscriptSegment.formatTime(record.duration), systemImage: "clock")
+                    Label("\(record.segments.count) 段", systemImage: "text.bubble")
+                    if record.segments.contains(where: \.isStarred) {
+                        Label("\(record.segments.filter(\.isStarred).count) 标星", systemImage: "star.fill")
+                            .foregroundStyle(.orange)
+                    }
                 }
-                Spacer()
+                .lineLimit(1)
+                .font(.caption)
+                .foregroundStyle(.secondary)
             }
-            .font(.caption)
-            .foregroundStyle(.secondary)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 11)
@@ -176,7 +178,8 @@ struct TranscriptPaneView: View {
                 Text("\(TranscriptSegment.formatTime(displayedTime)) / \(TranscriptSegment.formatTime(totalDuration))")
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
-                    .frame(minWidth: 82, alignment: .leading)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
 
                 Slider(
                     value: Binding(
@@ -196,54 +199,105 @@ struct TranscriptPaneView: View {
                 .controlSize(.small)
             }
 
-            HStack(spacing: 6) {
+            ViewThatFits(in: .horizontal) {
+                // 宽屏单行排版
+                HStack(spacing: 6) {
+                    playbackRatePills(pillHorizontalPadding: 6, spacing: 4)
+                    Spacer(minLength: 8)
+                    revealAudioButton
+                    retranscribeButton(title: "重新转写")
+                }
+
+                // 小屏紧凑排版（320~420pt）
                 HStack(spacing: 4) {
-                    ForEach(playbackRates, id: \.self) { rate in
-                        let isSelected = abs(playback.playbackRate - rate) < 0.01
-                        Button {
-                            playback.setRate(rate)
-                        } label: {
-                            Text(formatRate(rate))
-                                .font(.caption2.monospacedDigit().weight(isSelected ? .semibold : .regular))
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(
-                                    isSelected ? Color.accentColor.opacity(0.18) : Color.secondary.opacity(0.1),
-                                    in: Capsule()
-                                )
-                                .foregroundStyle(isSelected ? Color.accentColor : .secondary)
+                    playbackRatePills(pillHorizontalPadding: 4.5, spacing: 3)
+                    Spacer(minLength: 4)
+                    revealAudioButton
+                    retranscribeButton(title: "重转")
+                }
+
+                // 超窄兜底排版（倍速下拉 + 图标按钮）
+                HStack(spacing: 6) {
+                    Menu {
+                        ForEach(playbackRates, id: \.self) { rate in
+                            Button(formatRate(rate)) {
+                                playback.setRate(rate)
+                            }
                         }
-                        .buttonStyle(.plain)
+                    } label: {
+                        Label(formatRate(playback.playbackRate), systemImage: "speedometer")
+                            .font(.caption2.monospacedDigit())
                     }
-                }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
 
-                Spacer()
-
-                Button {
-                    viewModel.revealAudioFileInFinder(for: record)
-                } label: {
-                    Image(systemName: "folder")
-                        .font(.caption)
+                    Spacer(minLength: 4)
+                    revealAudioButton
+                    retranscribeButton(title: nil)
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.mini)
-                .help("在 Finder 中显示原音频文件")
-
-                Button {
-                    viewModel.triggerRetranscribe()
-                } label: {
-                    Label("重新转写", systemImage: "arrow.clockwise")
-                        .font(.caption)
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.mini)
-                .disabled(viewModel.isBusy || viewModel.isRecording)
-                .help("使用当前语音引擎重新离线转写该音频")
             }
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
         .background(Color(nsColor: .controlBackgroundColor).opacity(0.5))
+    }
+
+    private func playbackRatePills(pillHorizontalPadding: CGFloat, spacing: CGFloat) -> some View {
+        HStack(spacing: spacing) {
+            ForEach(playbackRates, id: \.self) { rate in
+                let isSelected = abs(playback.playbackRate - rate) < 0.01
+                Button {
+                    playback.setRate(rate)
+                } label: {
+                    Text(formatRate(rate))
+                        .font(.caption2.monospacedDigit().weight(isSelected ? .semibold : .regular))
+                        .lineLimit(1)
+                        .fixedSize()
+                        .padding(.horizontal, pillHorizontalPadding)
+                        .padding(.vertical, 2)
+                        .background(
+                            isSelected ? Color.accentColor.opacity(0.18) : Color.secondary.opacity(0.1),
+                            in: Capsule()
+                        )
+                        .foregroundStyle(isSelected ? Color.accentColor : .secondary)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .fixedSize(horizontal: true, vertical: false)
+    }
+
+    private var revealAudioButton: some View {
+        Button {
+            viewModel.revealAudioFileInFinder(for: record)
+        } label: {
+            Image(systemName: "folder")
+                .font(.caption)
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.mini)
+        .fixedSize()
+        .help("在 Finder 中显示原音频文件")
+    }
+
+    private func retranscribeButton(title: String?) -> some View {
+        Button {
+            viewModel.triggerRetranscribe()
+        } label: {
+            if let title {
+                Label(title, systemImage: "arrow.clockwise")
+                    .font(.caption)
+                    .lineLimit(1)
+            } else {
+                Image(systemName: "arrow.clockwise")
+                    .font(.caption)
+            }
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.mini)
+        .fixedSize()
+        .disabled(viewModel.isBusy || viewModel.isRecording)
+        .help("使用当前语音引擎重新离线转写该音频")
     }
 
     private func formatRate(_ rate: Float) -> String {
@@ -312,24 +366,54 @@ struct TranscriptPaneView: View {
                     }
 
                     if isAddingBookmark {
-                        HStack(spacing: 6) {
-                            TextField("00:00", text: $newBookmarkTimeText)
-                                .textFieldStyle(.roundedBorder)
-                                .font(.caption.monospacedDigit())
-                                .frame(width: 66)
-                            TextField("打点备注（如：敲定上线时间）", text: $newBookmarkLabel)
-                                .textFieldStyle(.roundedBorder)
-                                .font(.caption)
-                                .onSubmit { submitNewBookmark() }
-                            Button("添加") {
-                                submitNewBookmark()
+                        ViewThatFits(in: .horizontal) {
+                            HStack(spacing: 6) {
+                                TextField("00:00", text: $newBookmarkTimeText)
+                                    .textFieldStyle(.roundedBorder)
+                                    .font(.caption.monospacedDigit())
+                                    .frame(width: 66)
+                                TextField("打点备注（如：敲定上线时间）", text: $newBookmarkLabel)
+                                    .textFieldStyle(.roundedBorder)
+                                    .font(.caption)
+                                    .frame(minWidth: 150)
+                                    .onSubmit { submitNewBookmark() }
+                                Button("添加") {
+                                    submitNewBookmark()
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                                .fixedSize()
+                                Button("取消") {
+                                    isAddingBookmark = false
+                                }
+                                .controlSize(.small)
+                                .fixedSize()
                             }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.small)
-                            Button("取消") {
-                                isAddingBookmark = false
+
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack(spacing: 6) {
+                                    TextField("00:00", text: $newBookmarkTimeText)
+                                        .textFieldStyle(.roundedBorder)
+                                        .font(.caption.monospacedDigit())
+                                        .frame(width: 62)
+                                    TextField("打点备注", text: $newBookmarkLabel)
+                                        .textFieldStyle(.roundedBorder)
+                                        .font(.caption)
+                                        .onSubmit { submitNewBookmark() }
+                                }
+                                HStack(spacing: 6) {
+                                    Spacer()
+                                    Button("取消") {
+                                        isAddingBookmark = false
+                                    }
+                                    .controlSize(.small)
+                                    Button("添加") {
+                                        submitNewBookmark()
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .controlSize(.small)
+                                }
                             }
-                            .controlSize(.small)
                         }
                     }
 
@@ -388,9 +472,12 @@ struct TranscriptPaneView: View {
                     .foregroundStyle(.orange)
                 Text("会中随手记与重点打点")
                     .font(.caption.weight(.medium))
+                    .lineLimit(1)
                 if !record.bookmarks.isEmpty {
                     Text("\(record.bookmarks.count) 处打点")
                         .font(.caption2)
+                        .lineLimit(1)
+                        .fixedSize()
                         .foregroundStyle(.orange)
                         .padding(.horizontal, 5)
                         .padding(.vertical, 1)
@@ -399,12 +486,14 @@ struct TranscriptPaneView: View {
                 if !record.userNotes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     Text("含笔记")
                         .font(.caption2)
+                        .lineLimit(1)
+                        .fixedSize()
                         .foregroundStyle(.blue)
                         .padding(.horizontal, 5)
                         .padding(.vertical, 1)
                         .background(Color.blue.opacity(0.12), in: Capsule())
                 }
-                Spacer()
+                Spacer(minLength: 4)
             }
         }
         .padding(.horizontal, 14)
@@ -499,13 +588,16 @@ struct TranscriptPaneView: View {
                 Image(systemName: "magnifyingglass")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                TextField("页内搜索逐字稿关键词...", text: $transcriptFilterText)
+                TextField("搜索逐字稿关键词...", text: $transcriptFilterText)
                     .textFieldStyle(.plain)
                     .font(.caption)
+                    .frame(minWidth: 60)
                 if !transcriptFilterText.isEmpty || selectedSpeakerFilter != nil || onlyStarred {
                     Text("\(filteredSegments.count)/\(record.segments.count)")
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .fixedSize()
                 }
                 if !transcriptFilterText.isEmpty {
                     Button {
@@ -516,6 +608,7 @@ struct TranscriptPaneView: View {
                             .foregroundStyle(.secondary)
                     }
                     .buttonStyle(.plain)
+                    .fixedSize()
                 }
             }
             .padding(.horizontal, 8)

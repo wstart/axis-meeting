@@ -68,6 +68,7 @@ public struct AppSettings: Codable, Sendable, Equatable {
     public var includeObsidianWikiLinks: Bool
     public var autoExportMarkdownAfterMinutes: Bool
     public var copyAudioAlongsideMarkdown: Bool
+    public var hasCompletedOnboarding: Bool
 
     public static func defaultAPIBaseURL() -> String {
         let env = ProcessInfo.processInfo.environment
@@ -103,7 +104,8 @@ public struct AppSettings: Codable, Sendable, Equatable {
         includeCollapsedTranscriptInMarkdown: Bool = true,
         includeObsidianWikiLinks: Bool = true,
         autoExportMarkdownAfterMinutes: Bool = false,
-        copyAudioAlongsideMarkdown: Bool = false
+        copyAudioAlongsideMarkdown: Bool = false,
+        hasCompletedOnboarding: Bool = false
     ) {
         self.transcriptionBackend = transcriptionBackend
         self.enableDiarization = enableDiarization
@@ -124,6 +126,7 @@ public struct AppSettings: Codable, Sendable, Equatable {
         self.includeObsidianWikiLinks = includeObsidianWikiLinks
         self.autoExportMarkdownAfterMinutes = autoExportMarkdownAfterMinutes
         self.copyAudioAlongsideMarkdown = copyAudioAlongsideMarkdown
+        self.hasCompletedOnboarding = hasCompletedOnboarding
     }
 
     public static let recommendedModelScopeURLs: [(label: String, url: String)] = [
@@ -138,7 +141,7 @@ public struct AppSettings: Codable, Sendable, Equatable {
         case modelScopeBaseURL, fluidAudioRegistryURL, customSenseVoiceDirectory, mlxModelIDOrPath
         case defaultExportDirectory, markdownTemplate
         case includeCollapsedTranscriptInMarkdown, includeObsidianWikiLinks
-        case autoExportMarkdownAfterMinutes, copyAudioAlongsideMarkdown
+        case autoExportMarkdownAfterMinutes, copyAudioAlongsideMarkdown, hasCompletedOnboarding
     }
 
     public init(from decoder: Decoder) throws {
@@ -162,18 +165,75 @@ public struct AppSettings: Codable, Sendable, Equatable {
         includeObsidianWikiLinks = try c.decodeIfPresent(Bool.self, forKey: .includeObsidianWikiLinks) ?? true
         autoExportMarkdownAfterMinutes = try c.decodeIfPresent(Bool.self, forKey: .autoExportMarkdownAfterMinutes) ?? false
         copyAudioAlongsideMarkdown = try c.decodeIfPresent(Bool.self, forKey: .copyAudioAlongsideMarkdown) ?? false
+        hasCompletedOnboarding = try c.decodeIfPresent(Bool.self, forKey: .hasCompletedOnboarding) ?? false
     }
 
     public static func defaultMeetingsDirectory() -> URL {
-        FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Documents", isDirectory: true)
-            .appendingPathComponent("MeetingAgentNotes", isDirectory: true)
+        let fm = FileManager.default
+        let docs = fm.homeDirectoryForCurrentUser.appendingPathComponent("Documents", isDirectory: true)
+        let newDir = docs.appendingPathComponent("axis-meeting-notes", isDirectory: true)
+        let legacyDir = docs.appendingPathComponent("MeetingAgentNotes", isDirectory: true)
+        if fm.fileExists(atPath: legacyDir.path) && !fm.fileExists(atPath: newDir.path) {
+            return legacyDir
+        }
+        return newDir
+    }
+
+    private static func baseApplicationSupportDirectory() -> URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support", isDirectory: true)
+    }
+
+    private static let legacyMigrationOnce: Void = {
+        performLegacyDataMigration()
+    }()
+
+    public static func migrateLegacyDataIfNeeded() {
+        _ = legacyMigrationOnce
+    }
+
+    private static func performLegacyDataMigration() {
+        let fm = FileManager.default
+        let base = baseApplicationSupportDirectory()
+        let legacyDir = base.appendingPathComponent("MeetingAgent", isDirectory: true)
+        let newDir = base.appendingPathComponent("axis-meeting", isDirectory: true)
+        let newSQLite = newDir.appendingPathComponent("meetings.sqlite")
+
+        guard fm.fileExists(atPath: legacyDir.path),
+              !fm.fileExists(atPath: newSQLite.path) else {
+            return
+        }
+
+        try? fm.createDirectory(at: newDir, withIntermediateDirectories: true)
+
+        for filename in ["meetings.sqlite", "meetings.sqlite-wal", "meetings.sqlite-shm"] {
+            let src = legacyDir.appendingPathComponent(filename)
+            let dst = newDir.appendingPathComponent(filename)
+            if fm.fileExists(atPath: src.path), !fm.fileExists(atPath: dst.path) {
+                try? fm.copyItem(at: src, to: dst)
+            }
+        }
+
+        let legacyAudio = legacyDir.appendingPathComponent("Audio", isDirectory: true)
+        let newAudio = newDir.appendingPathComponent("Audio", isDirectory: true)
+        if fm.fileExists(atPath: legacyAudio.path) {
+            if !fm.fileExists(atPath: newAudio.path) {
+                try? fm.copyItem(at: legacyAudio, to: newAudio)
+            } else if let items = try? fm.contentsOfDirectory(atPath: legacyAudio.path) {
+                for item in items {
+                    let srcItem = legacyAudio.appendingPathComponent(item)
+                    let dstItem = newAudio.appendingPathComponent(item)
+                    if !fm.fileExists(atPath: dstItem.path) {
+                        try? fm.copyItem(at: srcItem, to: dstItem)
+                    }
+                }
+            }
+        }
     }
 
     public static func appSupportDirectory() -> URL {
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support", isDirectory: true)
-        return base.appendingPathComponent("MeetingAgent", isDirectory: true)
+        migrateLegacyDataIfNeeded()
+        return baseApplicationSupportDirectory().appendingPathComponent("axis-meeting", isDirectory: true)
     }
 
     /// 扫描本机 ModelScope 缓存与 `~/.cache/huggingface/hub` 中已下载的纯文本 MLX 模型，优先支持离线零下载直接加载。
@@ -260,10 +320,25 @@ public struct AppSettings: Codable, Sendable, Equatable {
 }
 
 public enum SettingsStorage {
-    private static let key = "com.meetingagent.appSettings.v1"
+    private static let key = "com.axis.meeting.appSettings.v1"
+    private static let legacyKey = "com.meetingagent.appSettings.v1"
+    private static let legacyBundleID = "com.local.MeetingAgent"
 
     public static func load() -> AppSettings {
-        if let data = UserDefaults.standard.data(forKey: key),
+        var loadedData = UserDefaults.standard.data(forKey: key)
+        var migratedFromLegacy = false
+
+        if loadedData == nil {
+            if let standardLegacy = UserDefaults.standard.data(forKey: legacyKey) {
+                loadedData = standardLegacy
+                migratedFromLegacy = true
+            } else if let suiteLegacy = UserDefaults(suiteName: legacyBundleID)?.data(forKey: legacyKey) {
+                loadedData = suiteLegacy
+                migratedFromLegacy = true
+            }
+        }
+
+        if let data = loadedData,
            var decoded = try? JSONDecoder().decode(AppSettings.self, from: data) {
             if !decoded.didMigrateToAPIBackendV1 {
                 decoded.llmBackend = .anthropicCompatible
@@ -271,11 +346,14 @@ public enum SettingsStorage {
                 decoded.apiKey = AppSettings.defaultAPIKey()
                 decoded.apiModelName = AppSettings.defaultAPIModel()
                 decoded.didMigrateToAPIBackendV1 = true
-                save(decoded)
+                migratedFromLegacy = true
             }
             if decoded.mlxModelIDOrPath.isEmpty,
                let first = AppSettings.discoverLocalMLXModels().first {
                 decoded.mlxModelIDOrPath = first.snapshotPath
+            }
+            if migratedFromLegacy {
+                save(decoded)
             }
             return decoded
         }

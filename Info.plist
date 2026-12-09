@@ -5,23 +5,23 @@
     <key>CFBundleDevelopmentRegion</key>
     <string>zh_CN</string>
     <key>CFBundleExecutable</key>
-    <string>MeetingAgent</string>
+    <string>axis-meeting</string>
     <key>CFBundleIdentifier</key>
-    <string>com.local.MeetingAgent</string>
+    <string>com.axis.meeting</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
-    <string>MeetingAgent</string>
+    <string>axis-meeting</string>
     <key>CFBundleDisplayName</key>
-    <string>MeetingAgent</string>
+    <string>axis-meeting</string>
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.2.3</string>
+    <string>1.0.0</string>
     <key>CFBundleVersion</key>
-    <string>8</string>
+    <string>10</string>
     <key>LSMinimumSystemVersion</key>
     <string>15.0</string>
     <key>NSHighResolutionCapable</key>
@@ -34,12 +34,12 @@
         <true/>
     </dict>
     <key>NSMicrophoneUsageDescription</key>
-    <string>MeetingAgent 需要访问您的麦克风以录制您在会议中的发言，所有音频仅在本地离线处理。</string>
+    <string>axis-meeting 需要访问您的麦克风以录制您在会议中的发言，所有音频仅在本地离线处理。</string>
     <key>NSAudioCaptureUsageDescription</key>
-    <string>MeetingAgent 需要系统音频录制权限以捕获会议中其他参会者的声音，所有音频仅在本地离线处理。</string>
+    <string>axis-meeting 需要系统音频录制权限以捕获会议中其他参会者的声音，所有音频仅在本地离线处理。</string>
     <key>NSRemindersFullAccessUsageDescription</key>
-    <string>当您手动批准行动项提案时，MeetingAgent 会将待办事项写入 Apple 提醒事项。</string>
+    <string>当您手动批准行动项提案时，axis-meeting 会将待办事项写入 Apple 提醒事项。</string>
     <key>NSCalendarsFullAccessUsageDescription</key>
-    <string>当您手动批准日程提案时，MeetingAgent 会将后续会议写入 Apple 日历。</string>
+    <string>当您手动批准日程提案时，axis-meeting 会将后续会议写入 Apple 日历。</string>
 </dict>
 </plist>

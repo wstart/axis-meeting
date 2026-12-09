@@ -1,3 +1,4 @@
+import AVFoundation
 import AppKit
 import Combine
 import Foundation
@@ -51,10 +52,15 @@ final class AppViewModel: ObservableObject {
     @Published var liveSegments: [TranscriptSegment] = []
     @Published var liveRecordingNoteDraft: String = ""
 
+    // Window, Onboarding & Permissions State
+    @Published var showOnboardingSheet: Bool = false
+    @Published var isMiniWindowMode: Bool = false
+    @Published var micPermissionGranted: Bool = false
+
     // Pipeline & UI State
     @Published var isBusy: Bool = false
     @Published var canCancelActiveTask: Bool = false
-    @Published var statusMessage: String = "就绪（纯离线模式）"
+    @Published var statusMessage: String = "就绪"
     @Published var progressValue: Double = 0
     @Published var streamingMinutesPreview: String = ""
     @Published var errorBanner: String?
@@ -94,9 +100,14 @@ final class AppViewModel: ObservableObject {
     private var chatTaskID: UUID?
 
     private var activeRecordingMeetingID: UUID?
-    private var activeRecordingBookmarks: [MeetingBookmark] = []
-    private var liveASRInFlightCount: Int = 0
+    private var finishingRecordingMeetingID: UUID?
+    @Published private var activeRecordingBookmarks: [MeetingBookmark] = []
+    private var liveMicASRInFlight: Int = 0
+    private var liveSysASRInFlight: Int = 0
+    private var savedNormalWindowFrame: NSRect?
     private var cancellables = Set<AnyCancellable>()
+
+    var activeRecordingBookmarksList: [MeetingBookmark] { activeRecordingBookmarks }
 
     init() {
         playback.objectWillChange
@@ -111,8 +122,17 @@ final class AppViewModel: ObservableObject {
             }
             .store(in: &cancellables)
 
+        refreshPermissionsStatus()
         bootstrapStore()
         downloads.refreshASRStatus(customSenseVoiceDirectory: settings.customSenseVoiceDirectory)
+
+        if !settings.hasCompletedOnboarding && !downloads.fluidAudioStatus.senseVoiceReady {
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(300))
+                guard let self, !self.settings.hasCompletedOnboarding else { return }
+                self.showOnboardingSheet = true
+            }
+        }
 
         let registryURL = settings.fluidAudioRegistryURL
         let customSenseVoiceDir = settings.customSenseVoiceDirectory
@@ -122,6 +142,7 @@ final class AppViewModel: ObservableObject {
                 registryBaseURL: registryURL,
                 customSenseVoiceDirectory: customSenseVoiceDir
             )
+            await engine.prewarmSenseVoiceIfAvailable()
         }
     }
 
@@ -195,6 +216,83 @@ final class AppViewModel: ObservableObject {
 
     func refreshFluidAudioStatus() {
         downloads.refreshASRStatus(customSenseVoiceDirectory: settings.customSenseVoiceDirectory)
+    }
+
+    // MARK: - Onboarding, Permissions & Mini Window
+
+    func refreshPermissionsStatus() {
+        micPermissionGranted = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
+    }
+
+    func requestMicPermissionFromWizard() {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let granted = await self.captureManager.requestMicrophonePermissionIfNeeded()
+            self.micPermissionGranted = granted
+        }
+    }
+
+    func completeOnboarding() {
+        settings.hasCompletedOnboarding = true
+        SettingsStorage.save(settings)
+        showOnboardingSheet = false
+    }
+
+    func toggleMiniWindowMode() {
+        isMiniWindowMode.toggle()
+        guard let window = NSApp.windows.first(where: { $0.canBecomeMain }) else { return }
+
+        if isMiniWindowMode {
+            savedNormalWindowFrame = window.frame
+            window.level = .floating
+            window.minSize = NSSize(width: 350, height: 280)
+
+            let miniSize = NSSize(width: 390, height: 340)
+            let currentFrame = window.frame
+            var targetFrame = NSRect(
+                x: currentFrame.maxX - miniSize.width,
+                y: currentFrame.maxY - miniSize.height,
+                width: miniSize.width,
+                height: miniSize.height
+            )
+            if let visible = (window.screen ?? NSScreen.main)?.visibleFrame {
+                targetFrame.origin.x = min(max(targetFrame.origin.x, visible.minX), visible.maxX - targetFrame.width)
+                targetFrame.origin.y = min(max(targetFrame.origin.y, visible.minY), visible.maxY - targetFrame.height)
+            }
+            DispatchQueue.main.async {
+                window.minSize = NSSize(width: 350, height: 280)
+                window.setFrame(targetFrame, display: true, animate: true)
+            }
+        } else {
+            window.level = .normal
+            let targetFrame: NSRect
+            if let saved = savedNormalWindowFrame {
+                targetFrame = saved
+            } else {
+                let defaultSize = NSSize(width: 1180, height: 760)
+                if let visible = (window.screen ?? NSScreen.main)?.visibleFrame {
+                    let w = min(defaultSize.width, visible.width)
+                    let h = min(defaultSize.height, visible.height)
+                    targetFrame = NSRect(
+                        x: visible.midX - w / 2,
+                        y: visible.midY - h / 2,
+                        width: w,
+                        height: h
+                    )
+                } else {
+                    targetFrame = NSRect(origin: window.frame.origin, size: defaultSize)
+                }
+            }
+            savedNormalWindowFrame = nil
+            DispatchQueue.main.async {
+                window.setFrame(targetFrame, display: true, animate: true)
+            }
+        }
+    }
+
+    func toggleLiveSegmentStar(_ segmentID: UUID) {
+        guard let idx = liveSegments.firstIndex(where: { $0.id == segmentID }) else { return }
+        liveSegments[idx].isStarred.toggle()
     }
 
     func chooseCustomSenseVoiceDirectory() {
@@ -479,11 +577,13 @@ final class AppViewModel: ObservableObject {
         let meetingID = UUID()
         let audioDir = AppSettings.appSupportDirectory().appendingPathComponent("Audio", isDirectory: true)
         activeRecordingMeetingID = meetingID
+        finishingRecordingMeetingID = nil
         activeRecordingBookmarks = []
         liveSegments = []
         liveRecordingNoteDraft = ""
         isRecordingPaused = false
-        liveASRInFlightCount = 0
+        liveMicASRInFlight = 0
+        liveSysASRInFlight = 0
 
         do {
             try await captureManager.startRecording(
@@ -513,31 +613,45 @@ final class AppViewModel: ObservableObject {
             statusMessage = captureSystemAudio ? "正在双轨录音（麦克风 + 系统音频）..." : "正在录音（仅麦克风）..."
         } catch {
             activeRecordingMeetingID = nil
+            finishingRecordingMeetingID = nil
             activeRecordingBookmarks = []
             liveSegments = []
+            liveMicASRInFlight = 0
+            liveSysASRInFlight = 0
             errorBanner = error.localizedDescription
         }
     }
 
     private func handleLiveAudioChunk(_ chunk: LiveAudioChunk, meetingID: UUID) {
-        guard isRecording,
-              !isRecordingPaused,
-              activeRecordingMeetingID == meetingID,
+        let isActiveRecording = isRecording && !isRecordingPaused && activeRecordingMeetingID == meetingID
+        let isFlushingOnStop = finishingRecordingMeetingID == meetingID
+        guard isActiveRecording || isFlushingOnStop,
               settings.transcriptionBackend == .fluidAudio,
-              downloads.fluidAudioStatus.senseVoiceReady,
-              liveASRInFlightCount < 2 else {
+              downloads.fluidAudioStatus.senseVoiceReady else {
             return
         }
 
-        let speakerID = chunk.source == .microphone ? "ME" : "Speaker 1"
+        let isMic = chunk.source == .microphone
+        if isMic {
+            guard liveMicASRInFlight < 2 else { return }
+            liveMicASRInFlight += 1
+        } else {
+            guard liveSysASRInFlight < 2 else { return }
+            liveSysASRInFlight += 1
+        }
+
+        let speakerID = isMic ? "ME" : "Speaker 1"
         let engine = fluidAudioEngine
-        liveASRInFlightCount += 1
 
         Task { [weak self] in
             defer {
                 Task { @MainActor [weak self] in
                     guard let self else { return }
-                    self.liveASRInFlightCount = max(0, self.liveASRInFlightCount - 1)
+                    if isMic {
+                        self.liveMicASRInFlight = max(0, self.liveMicASRInFlight - 1)
+                    } else {
+                        self.liveSysASRInFlight = max(0, self.liveSysASRInFlight - 1)
+                    }
                 }
             }
             guard let segment = try? await engine.transcribeLiveSamples(
@@ -549,14 +663,57 @@ final class AppViewModel: ObservableObject {
             ) else {
                 return
             }
+            let cleanedText = segment.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleanedText.isEmpty else { return }
+
+            var normalizedSegment = segment
+            normalizedSegment.text = cleanedText
+
             await MainActor.run {
                 guard let self,
-                      self.isRecording,
-                      self.activeRecordingMeetingID == meetingID else {
+                      (self.isRecording && self.activeRecordingMeetingID == meetingID)
+                        || self.finishingRecordingMeetingID == meetingID else {
                     return
                 }
-                self.liveSegments.append(segment)
-                self.liveSegments.sort { $0.startTime < $1.startTime }
+                self.appendLiveSegment(normalizedSegment)
+            }
+        }
+    }
+
+    private func appendLiveSegment(_ segment: TranscriptSegment) {
+        if let dupIdx = liveSegments.firstIndex(where: {
+            $0.source == segment.source
+            && abs($0.startTime - segment.startTime) < 0.05
+            && abs($0.endTime - segment.endTime) < 0.05
+        }) {
+            if segment.text.count > liveSegments[dupIdx].text.count {
+                let wasStarred = liveSegments[dupIdx].isStarred
+                var replacement = segment
+                replacement.isStarred = wasStarred || segment.isStarred
+                liveSegments[dupIdx] = replacement
+            }
+            return
+        }
+
+        if var last = liveSegments.last,
+           last.source == segment.source,
+           last.speakerID == segment.speakerID,
+           !last.isStarred,
+           (segment.startTime - last.endTime) >= -0.2,
+           (segment.startTime - last.endTime) < 0.35,
+           (max(last.endTime, segment.endTime) - last.startTime) < 14.0,
+           (last.text.count + segment.text.count) <= 220 {
+            let joiner = Self.needsSpaceBetween(last.text, segment.text) ? " " : ""
+            last.text += joiner + segment.text
+            last.endTime = max(last.endTime, segment.endTime)
+            liveSegments[liveSegments.count - 1] = last
+        } else {
+            liveSegments.append(segment)
+            liveSegments.sort {
+                if abs($0.startTime - $1.startTime) < 0.001 {
+                    return $0.endTime < $1.endTime
+                }
+                return $0.startTime < $1.startTime
             }
         }
     }
@@ -569,16 +726,31 @@ final class AppViewModel: ObservableObject {
         let savedBookmarks = activeRecordingBookmarks.sorted { $0.timestamp < $1.timestamp }
 
         do {
+            finishingRecordingMeetingID = meetingID
             let recorded = try captureManager.stopRecording(outputDirectory: audioDir, meetingID: meetingID)
             isRecording = false
             isRecordingPaused = false
             activeRecordingMeetingID = nil
-            activeRecordingBookmarks = []
-            liveSegments = []
-            liveRecordingNoteDraft = ""
             micLevel = 0
             systemLevel = 0
             systemSilenceWarning = false
+
+            try? await Task.sleep(for: .milliseconds(150))
+            let deadline = Date().addingTimeInterval(1.05)
+            while (liveMicASRInFlight + liveSysASRInFlight) > 0 && Date() < deadline {
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+
+            let rawLiveSegments = liveSegments
+            finishingRecordingMeetingID = nil
+            activeRecordingBookmarks = []
+            liveSegments = []
+            liveRecordingNoteDraft = ""
+
+            let initialLiveSegments = Self.preserveStars(
+                from: rawLiveSegments,
+                into: TranscriptPostProcessor.mergeSortedSegments(rawLiveSegments)
+            )
 
             let df = DateFormatter()
             df.dateFormat = "MM-dd HH:mm"
@@ -588,6 +760,7 @@ final class AppViewModel: ObservableObject {
                 createdAt: Date(),
                 duration: recorded.duration,
                 audioFilePath: recorded.mixedFileURL.path,
+                segments: initialLiveSegments,
                 userNotes: savedNotes,
                 bookmarks: savedBookmarks
             )
@@ -604,11 +777,15 @@ final class AppViewModel: ObservableObject {
                 showToast("未捕获到系统音频，若需录制对方声音请在「系统设置 → 隐私与安全性 → 屏幕与系统音频录制」授权。")
             }
 
+            let needsFullRefinement = (settings.enableDiarization && recorded.systemFileURL != nil)
+                || initialLiveSegments.isEmpty
+                || settings.transcriptionBackend != .fluidAudio
+
             await runOrJoinPipelineTask { [weak self] in
                 guard let self else { return }
                 self.isBusy = true
                 self.progressValue = 0.05
-                self.statusMessage = "开始离线语音转写..."
+                self.statusMessage = needsFullRefinement ? "开始离线语音精修转写..." : "逐字稿已就绪，正在生成会议纪要..."
                 defer {
                     if !Task.isCancelled {
                         self.isBusy = false
@@ -617,6 +794,14 @@ final class AppViewModel: ObservableObject {
                 }
 
                 do {
+                    if !needsFullRefinement {
+                        await self.fluidAudioEngine.unload()
+                        if !Task.isCancelled {
+                            await self.generateMinutesForSelectedMeeting()
+                        }
+                        return
+                    }
+
                     let engine = self.activeTranscriptionEngine()
                     var combinedSegments: [TranscriptSegment] = []
 
@@ -658,19 +843,27 @@ final class AppViewModel: ObservableObject {
 
                     try Task.checkCancellation()
                     let merged = TranscriptPostProcessor.mergeSortedSegments(combinedSegments)
-                    if var latest = self.meetings.first(where: { $0.id == record.id }) {
-                        latest.segments = merged
-                        record = latest
-                    } else {
-                        record.segments = merged
+                    let existingSegments = self.meetings.first(where: { $0.id == record.id })?.segments ?? []
+                    let refinedSegments = Self.preserveStars(
+                        from: initialLiveSegments + existingSegments,
+                        into: merged
+                    )
+
+                    if !refinedSegments.isEmpty || initialLiveSegments.isEmpty {
+                        if var latest = self.meetings.first(where: { $0.id == record.id }) {
+                            latest.segments = refinedSegments
+                            record = latest
+                        } else {
+                            record.segments = refinedSegments
+                        }
+                        self.upsertMeetingInMemory(record)
+                        try await self.store?.save(record)
                     }
-                    self.upsertMeetingInMemory(record)
-                    try await self.store?.save(record)
 
                     await self.fluidAudioEngine.unload()
 
                     if !record.segments.isEmpty, !Task.isCancelled {
-                        self.statusMessage = "转写完成，正在由离线 Agent 生成会议纪要..."
+                        self.statusMessage = "转写完成，正在生成会议纪要..."
                         await self.generateMinutesForSelectedMeeting()
                     } else if !Task.isCancelled {
                         self.statusMessage = "录音已保存（未检测到清晰语音，可手动重新转写）"
@@ -687,8 +880,10 @@ final class AppViewModel: ObservableObject {
                 }
             }
         } catch {
+            finishingRecordingMeetingID = nil
             isRecording = false
             isRecordingPaused = false
+            activeRecordingMeetingID = nil
             liveSegments = []
             errorBanner = error.localizedDescription
             statusMessage = "处理失败"
@@ -921,7 +1116,7 @@ final class AppViewModel: ObservableObject {
         upsertMeetingInMemory(sample)
         selectedMeetingID = sample.id
         Task { try? await store?.save(sample) }
-        showToast("已创建示例会议，可直接体验离线 Agent 生成纪要与 MD 导出")
+        showToast("已创建示例会议，可直接体验智能纪要生成与 MD 导出")
     }
 
     // MARK: - Agent Minutes & Chat
@@ -935,7 +1130,7 @@ final class AppViewModel: ObservableObject {
             self.errorBanner = nil
             self.isBusy = true
             self.streamingMinutesPreview = ""
-            self.statusMessage = "离线 Agent 启动中..."
+            self.statusMessage = "Agent 正在生成会议纪要..."
             defer {
                 if !Task.isCancelled {
                     self.isBusy = false
@@ -1526,6 +1721,30 @@ final class AppViewModel: ObservableObject {
             return
         }
         meetings[mIdx].chatHistory[cIdx].content = content
+    }
+
+    private static func preserveStars(
+        from starredSources: [TranscriptSegment],
+        into targetSegments: [TranscriptSegment]
+    ) -> [TranscriptSegment] {
+        let starred = starredSources.filter(\.isStarred)
+        guard !starred.isEmpty else { return targetSegments }
+
+        return targetSegments.map { seg in
+            if seg.isStarred { return seg }
+            let matched = starred.contains { star in
+                if star.id == seg.id { return true }
+                let sourceMatches = (star.source == seg.source) || (seg.source == .importedFile)
+                guard sourceMatches else { return false }
+                let overlap = min(seg.endTime, star.endTime) - max(seg.startTime, star.startTime)
+                if overlap > 0.05 { return true }
+                return abs(seg.startTime - star.startTime) < 0.25
+            }
+            guard matched else { return seg }
+            var updated = seg
+            updated.isStarred = true
+            return updated
+        }
     }
 
     private static func needsSpaceBetween(_ lhs: String, _ rhs: String) -> Bool {

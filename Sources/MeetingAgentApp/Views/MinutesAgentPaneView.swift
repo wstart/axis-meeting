@@ -61,45 +61,115 @@ struct MinutesAgentPaneView: View {
     // MARK: - Top Tab & Action Bar
 
     private var topInspectorBar: some View {
-        HStack(spacing: 10) {
-            Picker("", selection: $viewModel.inspectorTab) {
-                ForEach(InspectorPaneTab.allCases) { tab in
-                    Text(tab.rawValue).tag(tab)
+        ViewThatFits(in: .horizontal) {
+            // 1. 宽屏单行完整布局
+            HStack(spacing: 10) {
+                inspectorPicker(compact: false)
+                    .frame(maxWidth: 360)
+                    .fixedSize(horizontal: true, vertical: false)
+
+                Spacer(minLength: 8)
+
+                if viewModel.isBusy {
+                    cancelTaskButton
+                }
+                generateMinutesButton(compact: false)
+                exportMarkdownButton(compact: false)
+            }
+
+            // 2. 中等宽度单行紧凑布局
+            HStack(spacing: 6) {
+                inspectorPicker(compact: true)
+                    .fixedSize(horizontal: true, vertical: false)
+
+                Spacer(minLength: 4)
+
+                if viewModel.isBusy {
+                    cancelTaskButton
+                }
+                generateMinutesButton(compact: true)
+                exportMarkdownButton(compact: true)
+            }
+
+            // 3. 窄屏双行自适应布局（360~480pt）
+            VStack(spacing: 8) {
+                inspectorPicker(compact: true)
+                    .frame(maxWidth: .infinity)
+
+                HStack(spacing: 8) {
+                    Spacer(minLength: 0)
+                    if viewModel.isBusy {
+                        cancelTaskButton
+                    }
+                    generateMinutesButton(compact: false)
+                    exportMarkdownButton(compact: true)
                 }
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .frame(maxWidth: 360)
-
-            Spacer()
-
-            if viewModel.isBusy {
-                Button("取消") {
-                    viewModel.cancelActiveTask()
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-            }
-
-            Button {
-                viewModel.triggerGenerateMinutes()
-            } label: {
-                Label(record.minutes == nil ? "生成纪要" : "重新生成", systemImage: "sparkles")
-            }
-            .buttonStyle(.borderedProminent)
-            .disabled(viewModel.isBusy || record.segments.isEmpty)
-            .help("使用离线大模型生成结构化纪要 (⌘G)")
-
-            Button {
-                viewModel.exportMarkdownToDefaultDirectory(for: record)
-            } label: {
-                Label("一键导出 .md", systemImage: "square.and.arrow.up")
-            }
-            .disabled(viewModel.isBusy)
-            .help("导出 Markdown 到默认归档目录 (⌘E)")
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+    }
+
+    private func inspectorPicker(compact: Bool) -> some View {
+        Picker("", selection: $viewModel.inspectorTab) {
+            ForEach(InspectorPaneTab.allCases) { tab in
+                Text(compact ? compactTabTitle(for: tab) : tab.rawValue)
+                    .lineLimit(1)
+                    .tag(tab)
+            }
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+    }
+
+    private func compactTabTitle(for tab: InspectorPaneTab) -> String {
+        switch tab {
+        case .minutes: return "结构化纪要"
+        case .markdown: return "Markdown"
+        case .agentChat: return "Agent 问答"
+        }
+    }
+
+    private var cancelTaskButton: some View {
+        Button("取消") {
+            viewModel.cancelActiveTask()
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+        .fixedSize()
+    }
+
+    private func generateMinutesButton(compact: Bool) -> some View {
+        Button {
+            viewModel.triggerGenerateMinutes()
+        } label: {
+            Label(
+                record.minutes == nil
+                    ? "生成纪要"
+                    : (compact ? "重新生成" : "重新生成"),
+                systemImage: "sparkles"
+            )
+            .lineLimit(1)
+        }
+        .buttonStyle(.borderedProminent)
+        .controlSize(compact ? .small : .regular)
+        .fixedSize()
+        .disabled(viewModel.isBusy || record.segments.isEmpty)
+        .help("使用大模型生成结构化纪要 (⌘G)")
+    }
+
+    private func exportMarkdownButton(compact: Bool) -> some View {
+        Button {
+            viewModel.exportMarkdownToDefaultDirectory(for: record)
+        } label: {
+            Label(compact ? "导出 .md" : "一键导出 .md", systemImage: "square.and.arrow.up")
+                .lineLimit(1)
+        }
+        .buttonStyle(.bordered)
+        .controlSize(compact ? .small : .regular)
+        .fixedSize()
+        .disabled(viewModel.isBusy)
+        .help("导出 Markdown 到默认归档目录 (⌘E)")
     }
 
     // MARK: - Structured Minutes Tab
@@ -268,26 +338,56 @@ struct MinutesAgentPaneView: View {
                 Divider()
                     .padding(.vertical, 2)
 
-                // + 添加决策输入行
-                HStack(spacing: 6) {
-                    Image(systemName: "plus.circle")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    TextField("添加新决策结论...", text: $newDecisionSummary)
-                        .textFieldStyle(.roundedBorder)
-                        .font(.caption)
-                        .onSubmit { submitNewDecision() }
-                    TextField("决策依据（可选）", text: $newDecisionRationale)
-                        .textFieldStyle(.roundedBorder)
-                        .font(.caption)
-                        .frame(maxWidth: 160)
-                        .onSubmit { submitNewDecision() }
-                    Button("添加决策") {
-                        submitNewDecision()
+                // + 添加决策输入行（窄屏自动折为两行紧凑布局）
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "plus.circle")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        TextField("添加新决策结论...", text: $newDecisionSummary)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.caption)
+                            .frame(minWidth: 180)
+                            .onSubmit { submitNewDecision() }
+                        TextField("决策依据（可选）", text: $newDecisionRationale)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.caption)
+                            .frame(width: 150)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .onSubmit { submitNewDecision() }
+                        Button("添加决策") {
+                            submitNewDecision()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .fixedSize()
+                        .disabled(newDecisionSummary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(newDecisionSummary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "plus.circle")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            TextField("添加新决策结论...", text: $newDecisionSummary)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.caption)
+                                .onSubmit { submitNewDecision() }
+                        }
+                        HStack(spacing: 6) {
+                            TextField("决策依据（可选）", text: $newDecisionRationale)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.caption)
+                                .onSubmit { submitNewDecision() }
+                            Button("添加决策") {
+                                submitNewDecision()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .fixedSize()
+                            .disabled(newDecisionSummary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        }
+                    }
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -311,31 +411,69 @@ struct MinutesAgentPaneView: View {
                 Divider()
                     .padding(.vertical, 2)
 
-                // + 新增行动项快捷输入行
-                HStack(spacing: 6) {
-                    Image(systemName: "plus.circle")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    TextField("新增行动项内容...", text: $newActionTitle)
-                        .textFieldStyle(.roundedBorder)
-                        .font(.caption)
-                        .onSubmit { submitNewActionItem() }
-                    TextField("负责人", text: $newActionOwner)
-                        .textFieldStyle(.roundedBorder)
-                        .font(.caption)
-                        .frame(width: 82)
-                        .onSubmit { submitNewActionItem() }
-                    TextField("截止日期", text: $newActionDue)
-                        .textFieldStyle(.roundedBorder)
-                        .font(.caption)
-                        .frame(width: 96)
-                        .onSubmit { submitNewActionItem() }
-                    Button("+ 新增行动项") {
-                        submitNewActionItem()
+                // + 新增行动项快捷输入行（窄屏自动折为两行紧凑布局）
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "plus.circle")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        TextField("新增行动项内容...", text: $newActionTitle)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.caption)
+                            .frame(minWidth: 160)
+                            .onSubmit { submitNewActionItem() }
+                        TextField("负责人", text: $newActionOwner)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.caption)
+                            .frame(width: 82)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .onSubmit { submitNewActionItem() }
+                        TextField("截止日期", text: $newActionDue)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.caption)
+                            .frame(width: 96)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .onSubmit { submitNewActionItem() }
+                        Button("+ 新增行动项") {
+                            submitNewActionItem()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .fixedSize()
+                        .disabled(newActionTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(newActionTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "plus.circle")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            TextField("新增行动项内容...", text: $newActionTitle)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.caption)
+                                .onSubmit { submitNewActionItem() }
+                        }
+                        HStack(spacing: 6) {
+                            TextField("负责人", text: $newActionOwner)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.caption)
+                                .frame(minWidth: 64, maxWidth: 100)
+                                .onSubmit { submitNewActionItem() }
+                            TextField("截止日期", text: $newActionDue)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.caption)
+                                .frame(minWidth: 72, maxWidth: 120)
+                                .onSubmit { submitNewActionItem() }
+                            Spacer(minLength: 0)
+                            Button("+ 新增行动项") {
+                                submitNewActionItem()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .fixedSize()
+                            .disabled(newActionTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        }
+                    }
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -419,39 +557,80 @@ struct MinutesAgentPaneView: View {
                         .font(.callout)
                         .onSubmit { commitActionItemEdit(original: item) }
 
-                    HStack(spacing: 8) {
-                        HStack(spacing: 4) {
-                            Text("负责人:")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            TextField("负责人", text: $editActionOwner)
-                                .textFieldStyle(.roundedBorder)
-                                .font(.caption)
-                                .frame(width: 100)
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 8) {
+                            HStack(spacing: 4) {
+                                Text("负责人:")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                TextField("负责人", text: $editActionOwner)
+                                    .textFieldStyle(.roundedBorder)
+                                    .font(.caption)
+                                    .frame(width: 100)
+                            }
+                            .fixedSize()
+
+                            HStack(spacing: 4) {
+                                Text("截止:")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                TextField("如 周五前 / 2026-12-05", text: $editActionDue)
+                                    .textFieldStyle(.roundedBorder)
+                                    .font(.caption)
+                                    .frame(width: 140)
+                            }
+                            .fixedSize()
+
+                            Spacer(minLength: 4)
+
+                            Button("取消") {
+                                editingActionItemID = nil
+                            }
+                            .controlSize(.mini)
+                            .fixedSize()
+
+                            Button("保存") {
+                                commitActionItemEdit(original: item)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.mini)
+                            .fixedSize()
                         }
 
-                        HStack(spacing: 4) {
-                            Text("截止:")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            TextField("如 周五前 / 2026-12-05", text: $editActionDue)
-                                .textFieldStyle(.roundedBorder)
-                                .font(.caption)
-                                .frame(width: 140)
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 8) {
+                                HStack(spacing: 4) {
+                                    Text("负责人:")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                    TextField("负责人", text: $editActionOwner)
+                                        .textFieldStyle(.roundedBorder)
+                                        .font(.caption)
+                                        .frame(minWidth: 64, maxWidth: 100)
+                                }
+                                HStack(spacing: 4) {
+                                    Text("截止:")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                    TextField("截止日期", text: $editActionDue)
+                                        .textFieldStyle(.roundedBorder)
+                                        .font(.caption)
+                                        .frame(minWidth: 80, maxWidth: 140)
+                                }
+                            }
+                            HStack(spacing: 6) {
+                                Spacer()
+                                Button("取消") {
+                                    editingActionItemID = nil
+                                }
+                                .controlSize(.mini)
+                                Button("保存") {
+                                    commitActionItemEdit(original: item)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.mini)
+                            }
                         }
-
-                        Spacer()
-
-                        Button("取消") {
-                            editingActionItemID = nil
-                        }
-                        .controlSize(.mini)
-
-                        Button("保存") {
-                            commitActionItemEdit(original: item)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.mini)
                     }
                 }
                 .padding(8)
@@ -598,55 +777,115 @@ struct MinutesAgentPaneView: View {
         )
 
         return VStack(spacing: 0) {
-            // 顶栏：模板下拉框 + 排版/源码双模切换 + 导出动作
-            HStack(spacing: 8) {
-                Picker("模板", selection: templateBinding) {
-                    ForEach(MarkdownTemplateStyle.allCases) { style in
-                        Text(style.displayName).tag(style)
+            // 顶栏：模板下拉框 + 排版/源码双模切换 + 导出动作（窄屏自适应）
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    Picker("模板", selection: templateBinding) {
+                        ForEach(MarkdownTemplateStyle.allCases) { style in
+                            Text(style.displayName).tag(style)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 175)
+                    .fixedSize()
+                    .help("切换 Markdown 导出模板（即刻刷新预览）")
+
+                    Picker("", selection: $markdownMode) {
+                        ForEach(MarkdownPreviewMode.allCases) { mode in
+                            Text(mode.rawValue).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(width: 150)
+                    .fixedSize()
+
+                    if record.customMarkdownOverride != nil {
+                        customOverrideBadge
+                    }
+
+                    Spacer(minLength: 6)
+
+                    Button("复制 MD") {
+                        viewModel.copyMarkdownToClipboard()
+                    }
+                    .controlSize(.small)
+                    .fixedSize()
+
+                    Button("用默认应用打开") {
+                        viewModel.openExportedMarkdownInDefaultApp(for: record)
+                    }
+                    .controlSize(.small)
+                    .fixedSize()
+
+                    Button("保存到默认目录") {
+                        viewModel.exportMarkdownToDefaultDirectory(for: record)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .fixedSize()
+                }
+
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 6) {
+                        Picker("模板", selection: templateBinding) {
+                            ForEach(MarkdownTemplateStyle.allCases) { style in
+                                Text(style.displayName).tag(style)
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(minWidth: 110, maxWidth: 175)
+                        .help("切换 Markdown 导出模板（即刻刷新预览）")
+
+                        Spacer(minLength: 4)
+
+                        Picker("", selection: $markdownMode) {
+                            ForEach(MarkdownPreviewMode.allCases) { mode in
+                                Text(mode.rawValue).tag(mode)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .frame(width: 138)
+                        .fixedSize()
+                    }
+
+                    HStack(spacing: 6) {
+                        if record.customMarkdownOverride != nil {
+                            customOverrideBadge
+                        }
+                        Spacer(minLength: 0)
+
+                        Button {
+                            viewModel.copyMarkdownToClipboard()
+                        } label: {
+                            Label("复制 MD", systemImage: "doc.on.doc")
+                        }
+                        .controlSize(.small)
+                        .fixedSize()
+
+                        Button {
+                            viewModel.openExportedMarkdownInDefaultApp(for: record)
+                        } label: {
+                            Label("打开", systemImage: "arrow.up.forward.app")
+                        }
+                        .controlSize(.small)
+                        .fixedSize()
+                        .help("用默认应用打开")
+
+                        Button {
+                            viewModel.exportMarkdownToDefaultDirectory(for: record)
+                        } label: {
+                            Label("导出 .md", systemImage: "square.and.arrow.up")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .fixedSize()
+                        .help("保存到默认目录")
                     }
                 }
-                .labelsHidden()
-                .frame(width: 175)
-                .help("切换 Markdown 导出模板（即刻刷新预览）")
-
-                Picker("", selection: $markdownMode) {
-                    ForEach(MarkdownPreviewMode.allCases) { mode in
-                        Text(mode.rawValue).tag(mode)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .frame(width: 150)
-
-                if record.customMarkdownOverride != nil {
-                    Text("已自定义")
-                        .font(.caption2.bold())
-                        .foregroundStyle(.orange)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Color.orange.opacity(0.14), in: Capsule())
-                        .help("当前使用源码微调后的自定义 Markdown")
-                }
-
-                Spacer()
-
-                Button("复制 MD") {
-                    viewModel.copyMarkdownToClipboard()
-                }
-                .controlSize(.small)
-
-                Button("用默认应用打开") {
-                    viewModel.openExportedMarkdownInDefaultApp(for: record)
-                }
-                .controlSize(.small)
-
-                Button("保存到默认目录") {
-                    viewModel.exportMarkdownToDefaultDirectory(for: record)
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
             }
-            .padding(.horizontal, 14)
+            .padding(.horizontal, 12)
             .padding(.vertical, 8)
 
             Divider()
@@ -671,43 +910,36 @@ struct MinutesAgentPaneView: View {
         }
     }
 
+    private var customOverrideBadge: some View {
+        Text("已自定义")
+            .font(.caption2.bold())
+            .lineLimit(1)
+            .fixedSize()
+            .foregroundStyle(.orange)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(Color.orange.opacity(0.14), in: Capsule())
+            .help("当前使用源码微调后的自定义 Markdown")
+    }
+
     private func markdownSourceEditor(rendered: String) -> some View {
         VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                Image(systemName: "chevron.left.forwardslash.chevron.right")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Text(
-                    record.customMarkdownOverride != nil
-                        ? "当前处于手动微调覆盖模式，导出与复制将以保存后的源码为准。"
-                        : "可直接微调 Markdown 源码，点击「保存自定义修改」锁定当前内容。"
-                )
-                .font(.caption)
-                .foregroundStyle(.secondary)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    sourceEditorHintLabel
+                    Spacer(minLength: 6)
+                    sourceEditorButtons(rendered: rendered)
+                }
 
-                Spacer()
-
-                Button("重置为自动生成") {
-                    viewModel.updateCustomMarkdownOverride(nil)
-                    isMarkdownDraftDirty = false
-                    DispatchQueue.main.async {
-                        if let latest = viewModel.selectedMeeting {
-                            markdownSourceDraft = viewModel.renderPreviewMarkdown(for: latest)
-                        }
+                VStack(alignment: .leading, spacing: 6) {
+                    sourceEditorHintLabel
+                    HStack(spacing: 8) {
+                        Spacer()
+                        sourceEditorButtons(rendered: rendered)
                     }
                 }
-                .controlSize(.small)
-                .disabled(record.customMarkdownOverride == nil && !isMarkdownDraftDirty)
-
-                Button("保存自定义修改") {
-                    viewModel.updateCustomMarkdownOverride(markdownSourceDraft)
-                    isMarkdownDraftDirty = false
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .disabled(markdownSourceDraft == rendered && record.customMarkdownOverride != nil)
             }
-            .padding(.horizontal, 14)
+            .padding(.horizontal, 12)
             .padding(.vertical, 7)
             .background(Color(nsColor: .controlBackgroundColor))
 
@@ -726,6 +958,46 @@ struct MinutesAgentPaneView: View {
         }
     }
 
+    private var sourceEditorHintLabel: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "chevron.left.forwardslash.chevron.right")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Text(
+                record.customMarkdownOverride != nil
+                    ? "当前处于手动微调覆盖模式，导出与复制将以保存后的源码为准。"
+                    : "可直接微调 Markdown 源码，点击「保存自定义修改」锁定当前内容。"
+            )
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        }
+    }
+
+    @ViewBuilder
+    private func sourceEditorButtons(rendered: String) -> some View {
+        Button("重置为自动生成") {
+            viewModel.updateCustomMarkdownOverride(nil)
+            isMarkdownDraftDirty = false
+            DispatchQueue.main.async {
+                if let latest = viewModel.selectedMeeting {
+                    markdownSourceDraft = viewModel.renderPreviewMarkdown(for: latest)
+                }
+            }
+        }
+        .controlSize(.small)
+        .fixedSize()
+        .disabled(record.customMarkdownOverride == nil && !isMarkdownDraftDirty)
+
+        Button("保存自定义修改") {
+            viewModel.updateCustomMarkdownOverride(markdownSourceDraft)
+            isMarkdownDraftDirty = false
+        }
+        .buttonStyle(.borderedProminent)
+        .controlSize(.small)
+        .fixedSize()
+        .disabled(markdownSourceDraft == rendered && record.customMarkdownOverride != nil)
+    }
+
     // MARK: - Agent Chat Tab
 
     private var agentChatView: some View {
@@ -739,10 +1011,12 @@ struct MinutesAgentPaneView: View {
                             Text("可直接提问当前会议细节、跨会议对比历史决策，或要求创建系统提醒事项/日历。")
                                 .font(.callout)
                                 .foregroundStyle(.secondary)
-                            HStack(spacing: 8) {
-                                quickPromptChip("总结所有未决争议点")
-                                quickPromptChip("列出我负责的行动项并建提醒")
-                                quickPromptChip("结合历史会议对比本次决策变化")
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 8) {
+                                    quickPromptChip("总结所有未决争议点")
+                                    quickPromptChip("列出我负责的行动项并建提醒")
+                                    quickPromptChip("结合历史会议对比本次决策变化")
+                                }
                             }
                         }
                         .padding(14)
@@ -751,7 +1025,7 @@ struct MinutesAgentPaneView: View {
                             HStack {
                                 if msg.role == .user { Spacer(minLength: 40) }
                                 VStack(alignment: .leading, spacing: 4) {
-                                    Text(msg.role == .user ? "你" : "MeetingAgent")
+                                    Text(msg.role == .user ? "你" : "axis-meeting")
                                         .font(.caption2.bold())
                                         .foregroundStyle(.secondary)
                                     Text(msg.content)
