@@ -42,6 +42,7 @@ struct MainWorkspaceView: View {
     @State private var isDropTargeted = false
     @State private var compactDetailPane: CompactDetailPane = .transcript
     @State private var showHistoryDuringRecording = false
+    @FocusState private var isSearchFocused: Bool
 
     var body: some View {
         GeometryReader { geo in
@@ -345,50 +346,119 @@ struct MainWorkspaceView: View {
 
     private var sidebar: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 6) {
+            // Lightweight brand header
+            HStack(spacing: 8) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(AxisTheme.brandGradient)
+                        .frame(width: 22, height: 22)
+                    Image(systemName: "waveform")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundStyle(.white)
+                }
+                .shadow(color: Color.accentColor.opacity(0.24), radius: 4, y: 1)
+
+                Text("axis-meeting")
+                    .font(.system(size: 13, weight: .semibold, design: .rounded))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+
+                Spacer(minLength: 4)
+
+                AxisBadgePill(
+                    text: "\(viewModel.meetings.count) 场",
+                    color: .accentColor,
+                    prominent: !viewModel.meetings.isEmpty
+                )
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, 10)
+            .padding(.bottom, 6)
+
+            // Search box with focus glow
+            HStack(spacing: 7) {
                 Image(systemName: "magnifyingglass")
-                    .foregroundStyle(.secondary)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(isSearchFocused ? Color.accentColor : .secondary)
                 TextField("搜索会议标题或内容...", text: $viewModel.searchQuery)
                     .textFieldStyle(.plain)
+                    .font(.callout)
+                    .focused($isSearchFocused)
                 if !viewModel.searchQuery.isEmpty {
                     Button {
                         viewModel.searchQuery = ""
                     } label: {
                         Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 13))
                             .foregroundStyle(.secondary)
                     }
                     .buttonStyle(.plain)
                 }
             }
-            .padding(8)
-            .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
+            .padding(.horizontal, 9)
+            .padding(.vertical, 7)
+            .background(
+                Color(nsColor: .controlBackgroundColor).opacity(isSearchFocused ? 1.0 : 0.85),
+                in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .strokeBorder(
+                        isSearchFocused ? Color.accentColor.opacity(0.45) : Color.primary.opacity(0.08),
+                        lineWidth: isSearchFocused ? 1.3 : 0.8
+                    )
+            )
+            .shadow(
+                color: isSearchFocused ? Color.accentColor.opacity(0.16) : .clear,
+                radius: 5,
+                y: 1
+            )
+            .animation(.easeOut(duration: 0.15), value: isSearchFocused)
             .padding(.horizontal, 10)
-            .padding(.top, 10)
-            .padding(.bottom, 6)
+            .padding(.bottom, 8)
 
             if viewModel.filteredMeetings.isEmpty {
-                VStack(spacing: 12) {
+                VStack(spacing: 14) {
                     Spacer()
-                    Image(systemName: "waveform.badge.mic")
-                        .font(.system(size: 36))
+                    ZStack {
+                        Circle()
+                            .fill(AxisTheme.brandGradient)
+                            .opacity(0.14)
+                            .frame(width: 72, height: 72)
+                        Circle()
+                            .fill(AxisTheme.brandGradient)
+                            .frame(width: 52, height: 52)
+                            .shadow(color: Color.accentColor.opacity(0.28), radius: 8, y: 3)
+                        Image(systemName: "waveform.badge.mic")
+                            .font(.system(size: 22, weight: .semibold))
+                            .foregroundStyle(.white)
+                    }
+
+                    VStack(spacing: 5) {
+                        Text(viewModel.searchQuery.isEmpty ? "暂无本地会议记录" : "未找到匹配的会议")
+                            .font(.headline)
+                        Text(
+                            viewModel.searchQuery.isEmpty
+                                ? "点击右上角「开始录音」、拖入本地音频或点击「导入音频」，所有处理 100% 离线完成。"
+                                : "请尝试更换搜索关键词。"
+                        )
+                        .font(.caption)
                         .foregroundStyle(.secondary)
-                    Text(viewModel.searchQuery.isEmpty ? "暂无本地会议记录" : "未找到匹配的会议")
-                        .font(.headline)
-                    Text(
-                        viewModel.searchQuery.isEmpty
-                            ? "点击右上角「开始录音」、拖入本地音频或点击「导入音频」，所有处理 100% 离线完成。"
-                            : "请尝试更换搜索关键词。"
-                    )
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 16)
+                        .multilineTextAlignment(.center)
+                        .lineSpacing(2)
+                        .padding(.horizontal, 18)
+                    }
 
                     if viewModel.searchQuery.isEmpty {
-                        Button("加载示例会议") {
+                        Button {
                             viewModel.createSampleMeeting()
+                        } label: {
+                            Label("加载示例会议", systemImage: "sparkles")
+                                .font(.callout.weight(.medium))
                         }
                         .buttonStyle(.borderedProminent)
+                        .controlSize(.regular)
+                        .padding(.top, 2)
                     }
                     Spacer()
                 }
@@ -396,48 +466,10 @@ struct MainWorkspaceView: View {
             } else {
                 List(selection: $viewModel.selectedMeetingID) {
                     ForEach(viewModel.filteredMeetings) { meeting in
-                        VStack(alignment: .leading, spacing: 5) {
-                            Text(meeting.title)
-                                .font(.subheadline.weight(.semibold))
-                                .lineLimit(2)
-                                .fixedSize(horizontal: false, vertical: true)
-
-                            if let summary = meeting.minutes?.oneLineSummary.trimmingCharacters(in: .whitespacesAndNewlines),
-                               !summary.isEmpty {
-                                Text(summary)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(2)
-                            }
-
-                            HStack(spacing: 6) {
-                                Text(meeting.createdAt.formatted(date: .numeric, time: .shortened))
-                                    .lineLimit(1)
-                                Text("·")
-                                Text(TranscriptSegment.formatTime(meeting.duration))
-                                Spacer(minLength: 4)
-                                if meeting.minutes != nil {
-                                    Image(systemName: "sparkles")
-                                        .foregroundStyle(.blue)
-                                        .help("已生成离线纪要")
-                                }
-                                if meeting.lastExportedMarkdownPath != nil {
-                                    Image(systemName: "doc.text.fill")
-                                        .foregroundStyle(.green)
-                                        .help("已导出 Markdown")
-                                }
-                                if !meeting.bookmarks.isEmpty {
-                                    Image(systemName: "bookmark.fill")
-                                        .foregroundStyle(.orange)
-                                        .help("包含 \(meeting.bookmarks.count) 个重点打点")
-                                }
-                            }
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                        }
-                        .padding(.vertical, 4)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .help(meeting.title)
+                        SidebarMeetingRow(
+                            meeting: meeting,
+                            isSelected: viewModel.selectedMeetingID == meeting.id
+                        )
                         .tag(meeting.id)
                         .contextMenu {
                             Button("一键导出 Markdown") {
@@ -470,35 +502,51 @@ struct MainWorkspaceView: View {
             }
 
             Divider()
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
                 Button {
                     viewModel.createSampleMeeting()
                 } label: {
                     Label("新建示例", systemImage: "plus.circle")
-                        .font(.caption)
+                        .font(.caption.weight(.medium))
                         .lineLimit(1)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(Color.primary.opacity(0.06), in: Capsule())
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75)
+                        )
                 }
-                .buttonStyle(.borderless)
+                .buttonStyle(.plain)
 
                 Button {
                     viewModel.exportAllMeetingsToDefaultDirectory()
                 } label: {
                     Label("全部导出", systemImage: "square.and.arrow.up.on.square")
-                        .font(.caption)
+                        .font(.caption.weight(.medium))
                         .lineLimit(1)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(Color.primary.opacity(0.06), in: Capsule())
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75)
+                        )
                 }
-                .buttonStyle(.borderless)
+                .buttonStyle(.plain)
                 .disabled(viewModel.meetings.isEmpty)
+                .opacity(viewModel.meetings.isEmpty ? 0.45 : 1.0)
                 .help("将所有本地会议记录批量导出为 Markdown (⌘⇧E)")
 
                 Spacer(minLength: 4)
                 Text("共 \(viewModel.meetings.count) 场")
-                    .font(.caption2)
+                    .font(.caption2.monospacedDigit().weight(.medium))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
-            .padding(.horizontal, 12)
+            .padding(.horizontal, 10)
             .padding(.vertical, 8)
+            .background(.ultraThinMaterial)
         }
         .frame(maxHeight: .infinity, alignment: .top)
         .background(Color(nsColor: .windowBackgroundColor))
@@ -556,10 +604,13 @@ struct MainWorkspaceView: View {
                             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                         }
                     } else {
-                        ContentUnavailableView(
-                            "选择或开始一场会议",
-                            systemImage: "mic.badge.plus",
-                            description: Text("支持直接拖入本地音频文件 · 纯原生 Swift 离线语音转写、本地/云端大模型纪要生成与 Markdown 导出。")
+                        StudioWelcomeHeroView(
+                            isCompact: isNarrowDetail || isCompactWidth,
+                            isBusy: viewModel.isBusy,
+                            isRecording: viewModel.isRecording,
+                            onStartRecording: { viewModel.toggleRecording() },
+                            onImportAudio: { viewModel.importAudioFile() },
+                            onCreateSample: { viewModel.createSampleMeeting() }
                         )
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
@@ -638,12 +689,24 @@ struct MainWorkspaceView: View {
                         statusText: isNarrow ? nil : viewModel.statusMessage
                     )
 
-                    AudioLevelMeterPair(
-                        micLevel: viewModel.isRecordingPaused ? 0 : viewModel.micLevel,
-                        systemLevel: viewModel.isRecordingPaused ? 0 : viewModel.systemLevel,
-                        captureSystemAudio: viewModel.captureSystemAudio,
-                        barWidth: isNarrow ? 34 : 52
-                    )
+                    HStack(spacing: 6) {
+                        AxisAudioSpectrumMeter(
+                            label: isNarrow ? "麦" : "麦克风",
+                            level: viewModel.isRecordingPaused ? 0 : viewModel.micLevel,
+                            color: .green,
+                            barCount: isNarrow ? 5 : 6,
+                            compact: isNarrow
+                        )
+                        if viewModel.captureSystemAudio {
+                            AxisAudioSpectrumMeter(
+                                label: isNarrow ? "系" : "系统音",
+                                level: viewModel.isRecordingPaused ? 0 : viewModel.systemLevel,
+                                color: .blue,
+                                barCount: isNarrow ? 5 : 6,
+                                compact: isNarrow
+                            )
+                        }
+                    }
 
                     Spacer(minLength: 4)
 
@@ -712,8 +775,12 @@ struct MainWorkspaceView: View {
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 10)
-                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
-                .shadow(radius: 4)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.1), lineWidth: 0.8)
+                )
+                .shadow(color: .black.opacity(0.14), radius: 10, x: 0, y: 4)
                 .padding(.horizontal, 20)
             }
 
@@ -727,10 +794,313 @@ struct MainWorkspaceView: View {
                 .padding(.horizontal, 14)
                 .padding(.vertical, 8)
                 .background(.ultraThickMaterial, in: Capsule())
-                .shadow(radius: 3)
+                .overlay(
+                    Capsule()
+                        .strokeBorder(Color.primary.opacity(0.1), lineWidth: 0.8)
+                )
+                .shadow(color: .black.opacity(0.14), radius: 10, x: 0, y: 4)
             }
         }
         .padding(.bottom, 16)
+    }
+}
+
+// MARK: - Sidebar Meeting Row & Studio Welcome Hero
+
+private struct SidebarMeetingRow: View {
+    let meeting: MeetingRecord
+    let isSelected: Bool
+
+    private var hasBadges: Bool {
+        meeting.minutes != nil || meeting.lastExportedMarkdownPath != nil || !meeting.bookmarks.isEmpty
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(meeting.title)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(.primary)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if let summary = meeting.minutes?.oneLineSummary.trimmingCharacters(in: .whitespacesAndNewlines),
+               !summary.isEmpty {
+                Text(summary)
+                    .font(.caption)
+                    .foregroundStyle(.secondary.opacity(0.9))
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 6) {
+                    timeAndDurationMeta
+                    Spacer(minLength: 4)
+                    if hasBadges {
+                        badgePillsRow
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    timeAndDurationMeta
+                    if hasBadges {
+                        badgePillsRow
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 7)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(isSelected ? Color.clear : Color(nsColor: .controlBackgroundColor).opacity(0.55))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .strokeBorder(isSelected ? Color.clear : Color.primary.opacity(0.06), lineWidth: 0.75)
+        )
+        .padding(.vertical, 2)
+        .help(meeting.title)
+    }
+
+    private var timeAndDurationMeta: some View {
+        HStack(spacing: 4) {
+            Text(meeting.createdAt.formatted(date: .numeric, time: .shortened))
+                .lineLimit(1)
+            Text("·")
+            Text(TranscriptSegment.formatTime(meeting.duration))
+                .lineLimit(1)
+        }
+        .font(.caption2.monospacedDigit())
+        .foregroundStyle(.secondary)
+    }
+
+    private var badgePillsRow: some View {
+        HStack(spacing: 4) {
+            if meeting.minutes != nil {
+                sidebarPill(text: "✨ 纪要", color: .blue)
+                    .help("已生成离线纪要")
+            }
+            if meeting.lastExportedMarkdownPath != nil {
+                sidebarPill(text: "MD", color: .green)
+                    .help("已导出 Markdown")
+            }
+            if !meeting.bookmarks.isEmpty {
+                sidebarPill(text: "★ \(meeting.bookmarks.count)", color: .orange)
+                    .help("包含 \(meeting.bookmarks.count) 个重点打点")
+            }
+        }
+    }
+
+    private func sidebarPill(text: String, color: Color) -> some View {
+        Text(text)
+            .font(.system(size: 10, weight: .semibold, design: .rounded))
+            .monospacedDigit()
+            .lineLimit(1)
+            .fixedSize()
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(
+                isSelected ? Color.white.opacity(0.22) : color.opacity(0.14),
+                in: Capsule()
+            )
+            .overlay(
+                Capsule()
+                    .strokeBorder(
+                        isSelected ? Color.white.opacity(0.32) : color.opacity(0.24),
+                        lineWidth: 0.6
+                    )
+            )
+            .foregroundStyle(isSelected ? Color.primary : color)
+    }
+}
+
+private struct StudioWelcomeHeroView: View {
+    let isCompact: Bool
+    let isBusy: Bool
+    let isRecording: Bool
+    let onStartRecording: () -> Void
+    let onImportAudio: () -> Void
+    let onCreateSample: () -> Void
+
+    var body: some View {
+        ZStack {
+            AxisTheme.subtleHeroGradient
+                .ignoresSafeArea()
+
+            ScrollView {
+                VStack(spacing: 26) {
+                    VStack(spacing: 14) {
+                        ZStack {
+                            Circle()
+                                .fill(AxisTheme.brandGradient)
+                                .opacity(0.16)
+                                .frame(width: 96, height: 96)
+                                .blur(radius: 6)
+
+                            RoundedRectangle(cornerRadius: 22, style: .continuous)
+                                .fill(AxisTheme.brandGradient)
+                                .frame(width: 68, height: 68)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 22, style: .continuous)
+                                        .strokeBorder(Color.white.opacity(0.25), lineWidth: 1)
+                                )
+                                .shadow(color: Color.accentColor.opacity(0.30), radius: 14, y: 6)
+
+                            Image(systemName: "waveform.and.mic")
+                                .font(.system(size: 28, weight: .semibold))
+                                .foregroundStyle(.white)
+                        }
+
+                        VStack(spacing: 8) {
+                            HStack(spacing: 8) {
+                                Text("axis-meeting")
+                                    .font(.system(size: 26, weight: .bold, design: .rounded))
+                                    .foregroundStyle(.primary)
+
+                                AxisBadgePill(
+                                    text: "100% 本机离线",
+                                    icon: "lock.shield.fill",
+                                    color: .accentColor,
+                                    prominent: true
+                                )
+                            }
+
+                            Text("原生 Swift 双轨录音、本地语音转写、大模型会议纪要与 Markdown 归档工作台。")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.center)
+                                .frame(maxWidth: 460)
+                        }
+                    }
+
+                    if isCompact {
+                        VStack(spacing: 10) {
+                            quickCards
+                        }
+                        .frame(maxWidth: 680)
+                    } else {
+                        HStack(alignment: .top, spacing: 12) {
+                            quickCards
+                        }
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: 680)
+                    }
+                }
+                .padding(.horizontal, isCompact ? 18 : 32)
+                .padding(.vertical, 36)
+                .frame(maxWidth: .infinity, minHeight: 420)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var quickCards: some View {
+        StudioWelcomeActionCard(
+            title: "开始双轨录音",
+            subtitle: "捕获麦克风与系统音频，停顿即刻实时转写上屏",
+            icon: "record.circle.fill",
+            accent: .red,
+            shortcutBadge: "⌘R",
+            isDisabled: isBusy,
+            action: onStartRecording
+        )
+
+        StudioWelcomeActionCard(
+            title: "导入本地音频",
+            subtitle: "选择 wav / m4a / mp3 等文件，或直接拖入窗口",
+            icon: "square.and.arrow.down.fill",
+            accent: .blue,
+            shortcutBadge: "⌘O · 拖拽",
+            isDisabled: isRecording || isBusy,
+            action: onImportAudio
+        )
+
+        StudioWelcomeActionCard(
+            title: "加载示例会议",
+            subtitle: "一键生成示例逐字稿，体验智能纪要与 MD 导出",
+            icon: "sparkles",
+            accent: .purple,
+            shortcutBadge: "一键体验",
+            isDisabled: false,
+            action: onCreateSample
+        )
+    }
+}
+
+private struct StudioWelcomeActionCard: View {
+    let title: String
+    let subtitle: String
+    let icon: String
+    let accent: Color
+    let shortcutBadge: String
+    let isDisabled: Bool
+    let action: () -> Void
+
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .center) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .fill(accent.opacity(0.14))
+                            .frame(width: 34, height: 34)
+                        Image(systemName: icon)
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(accent)
+                    }
+
+                    Spacer(minLength: 6)
+
+                    Text(shortcutBadge)
+                        .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(accent.opacity(0.10), in: Capsule())
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(accent.opacity(0.22), lineWidth: 0.6)
+                        )
+                        .foregroundStyle(accent)
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+
+                    Text(subtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(3)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Spacer(minLength: 0)
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .axisSurfaceCard(
+                cornerRadius: 13,
+                fillOpacity: isHovered && !isDisabled ? 1.0 : 0.92,
+                borderColor: isHovered && !isDisabled ? accent.opacity(0.45) : Color.primary.opacity(0.08),
+                borderWidth: isHovered && !isDisabled ? 1.2 : 1,
+                shadowOpacity: isHovered && !isDisabled ? 0.08 : 0.03
+            )
+            .scaleEffect(isHovered && !isDisabled ? 1.01 : 1.0)
+            .contentShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .disabled(isDisabled)
+        .opacity(isDisabled ? 0.5 : 1.0)
+        .onHover { hovering in
+            withAnimation(.easeOut(duration: 0.14)) {
+                isHovered = hovering
+            }
+        }
     }
 }
 
@@ -763,14 +1133,23 @@ private struct RecordingLiveStageView: View {
             bottomQuickNoteBar
                 .padding(.horizontal, isCompact ? 12 : 18)
                 .padding(.vertical, 10)
-                .background(Color(nsColor: .controlBackgroundColor).opacity(0.45))
+                .background(.ultraThinMaterial)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(nsColor: .windowBackgroundColor))
     }
 
     private var topStatusCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let stateColor: Color = viewModel.isRecordingPaused ? .orange : .red
+        let cardGradient: LinearGradient = viewModel.isRecordingPaused
+            ? LinearGradient(
+                colors: [Color.orange.opacity(0.11), Color.yellow.opacity(0.03)],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+            : AxisTheme.recordingGradient
+
+        return VStack(alignment: .leading, spacing: 10) {
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 12) {
                     stageHeaderLeft
@@ -796,6 +1175,9 @@ private struct RecordingLiveStageView: View {
                 Label("系统音暂未检测到信号，请确认系统音频采集权限或播放端音量", systemImage: "exclamationmark.triangle.fill")
                     .font(.caption)
                     .foregroundStyle(.orange)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
 
             if !viewModel.activeRecordingBookmarksList.isEmpty {
@@ -822,22 +1204,29 @@ private struct RecordingLiveStageView: View {
                             .padding(.horizontal, 8)
                             .padding(.vertical, 3)
                             .background(Color.orange.opacity(0.14), in: Capsule())
+                            .overlay(
+                                Capsule()
+                                    .strokeBorder(Color.orange.opacity(0.24), lineWidth: 0.6)
+                            )
                         }
                     }
                 }
+                .fixedSize(horizontal: false, vertical: true)
             }
         }
         .padding(14)
         .background(
-            Color(nsColor: .controlBackgroundColor),
-            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+            ZStack {
+                RoundedRectangle(cornerRadius: AxisTheme.cardCornerRadius, style: .continuous)
+                    .fill(Color(nsColor: .controlBackgroundColor))
+                RoundedRectangle(cornerRadius: AxisTheme.cardCornerRadius, style: .continuous)
+                    .fill(cardGradient)
+            }
+            .shadow(color: stateColor.opacity(0.08), radius: 10, x: 0, y: 3)
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(
-                    (viewModel.isRecordingPaused ? Color.orange : Color.red).opacity(0.24),
-                    lineWidth: 1
-                )
+            RoundedRectangle(cornerRadius: AxisTheme.cardCornerRadius, style: .continuous)
+                .strokeBorder(stateColor.opacity(0.26), lineWidth: 1)
         )
     }
 
@@ -850,12 +1239,24 @@ private struct RecordingLiveStageView: View {
                 statusText: isCompact ? nil : (viewModel.isRecordingPaused ? "已暂停录音" : "正在实时转录")
             )
 
-            AudioLevelMeterPair(
-                micLevel: viewModel.isRecordingPaused ? 0 : viewModel.micLevel,
-                systemLevel: viewModel.isRecordingPaused ? 0 : viewModel.systemLevel,
-                captureSystemAudio: viewModel.captureSystemAudio,
-                barWidth: isCompact ? 38 : 54
-            )
+            HStack(spacing: 6) {
+                AxisAudioSpectrumMeter(
+                    label: isCompact ? "麦" : "麦克风",
+                    level: viewModel.isRecordingPaused ? 0 : viewModel.micLevel,
+                    color: .green,
+                    barCount: isCompact ? 5 : 7,
+                    compact: isCompact
+                )
+                if viewModel.captureSystemAudio {
+                    AxisAudioSpectrumMeter(
+                        label: isCompact ? "系" : "系统音",
+                        level: viewModel.isRecordingPaused ? 0 : viewModel.systemLevel,
+                        color: .blue,
+                        barCount: isCompact ? 5 : 7,
+                        compact: isCompact
+                    )
+                }
+            }
         }
     }
 
@@ -906,7 +1307,7 @@ private struct RecordingLiveStageView: View {
 
     private var liveTranscriptFeed: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
                 HStack(spacing: 6) {
                     Image(systemName: "captions.bubble.fill")
                         .foregroundStyle(Color.accentColor)
@@ -914,17 +1315,18 @@ private struct RecordingLiveStageView: View {
                         .font(.subheadline.weight(.semibold))
                 }
 
-                Text("共 \(viewModel.liveSegments.count) 段")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                AxisBadgePill(
+                    text: "共 \(viewModel.liveSegments.count) 段",
+                    color: .secondary
+                )
 
                 if starredCount > 0 {
-                    Label("\(starredCount) 标星", systemImage: "star.fill")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.orange)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .background(Color.orange.opacity(0.14), in: Capsule())
+                    AxisBadgePill(
+                        text: "\(starredCount) 标星",
+                        icon: "star.fill",
+                        color: .orange,
+                        prominent: true
+                    )
                 }
 
                 Spacer()
@@ -1000,9 +1402,9 @@ private struct RecordingLiveStageView: View {
             .lineLimit(1...3)
             .padding(.horizontal, 10)
             .padding(.vertical, 7)
-            .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
             .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
                     .strokeBorder(Color.secondary.opacity(0.18), lineWidth: 1)
             )
         }
@@ -1012,6 +1414,8 @@ private struct RecordingLiveStageView: View {
 private struct LiveTranscriptBubbleRow: View {
     let segment: TranscriptSegment
     let onToggleStar: () -> Void
+
+    @State private var isHovered = false
 
     private var isMicrophone: Bool {
         segment.source == .microphone || segment.speakerID == "ME"
@@ -1024,37 +1428,54 @@ private struct LiveTranscriptBubbleRow: View {
         return segment.speakerID.isEmpty ? "对方 · 系统音" : "\(segment.speakerID) · 系统音"
     }
 
-    private var accentColor: Color {
-        isMicrophone ? .blue : .purple
+    private var speakerColor: Color {
+        AxisTheme.speakerColor(speakerID: segment.speakerID, source: segment.source)
     }
 
     var body: some View {
-        HStack(alignment: .top, spacing: 10) {
-            RoundedRectangle(cornerRadius: 2)
-                .fill(accentColor)
-                .frame(width: 3.5)
+        HStack(alignment: .top, spacing: 11) {
+            AxisSpeakerAvatar(
+                displayName: speakerLabel,
+                speakerID: segment.speakerID,
+                source: segment.source,
+                size: 28
+            )
+            .padding(.top, 1)
 
-            VStack(alignment: .leading, spacing: 5) {
+            VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 8) {
-                    Text(segment.formattedTimestamp)
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.secondary)
-
                     Text(speakerLabel)
                         .font(.caption.weight(.semibold))
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .background(accentColor.opacity(0.14), in: Capsule())
-                        .foregroundStyle(accentColor)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 2.5)
+                        .background(speakerColor.opacity(0.13), in: Capsule())
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(speakerColor.opacity(0.24), lineWidth: 0.6)
+                        )
+                        .foregroundStyle(speakerColor)
+
+                    Text(segment.formattedTimestamp)
+                        .font(.caption2.monospacedDigit().weight(.medium))
+                        .foregroundStyle(.secondary)
 
                     Spacer()
 
                     Button {
-                        onToggleStar()
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.56)) {
+                            onToggleStar()
+                        }
                     } label: {
                         Image(systemName: segment.isStarred ? "star.fill" : "star")
                             .font(.callout)
-                            .foregroundStyle(segment.isStarred ? .orange : .secondary)
+                            .foregroundStyle(segment.isStarred ? .orange : (isHovered ? .primary : .secondary))
+                            .scaleEffect(segment.isStarred ? 1.12 : 1.0)
+                            .symbolEffect(.bounce, value: segment.isStarred)
+                            .padding(4)
+                            .background(
+                                Circle()
+                                    .fill(segment.isStarred ? Color.orange.opacity(0.15) : Color.primary.opacity(isHovered ? 0.06 : 0))
+                            )
                     }
                     .buttonStyle(.plain)
                     .help(segment.isStarred ? "取消重点标星" : "标记为重点语句")
@@ -1062,69 +1483,142 @@ private struct LiveTranscriptBubbleRow: View {
 
                 Text(segment.text)
                     .font(.body)
+                    .lineSpacing(2.5)
                     .foregroundStyle(.primary)
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
+        .padding(.horizontal, 13)
+        .padding(.vertical, 11)
         .background(
-            (segment.isStarred ? Color.orange.opacity(0.08) : accentColor.opacity(0.06)),
-            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+            ZStack {
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .fill(Color(nsColor: .controlBackgroundColor).opacity(0.75))
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .fill(
+                        segment.isStarred
+                            ? Color.orange.opacity(0.08)
+                            : speakerColor.opacity(isHovered ? 0.075 : 0.04)
+                    )
+            }
+            .shadow(
+                color: .black.opacity(isHovered || segment.isStarred ? 0.05 : 0.02),
+                radius: 6,
+                y: 2
+            )
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
                 .strokeBorder(
-                    segment.isStarred ? Color.orange.opacity(0.35) : accentColor.opacity(0.14),
+                    segment.isStarred
+                        ? Color.orange.opacity(0.38)
+                        : speakerColor.opacity(isHovered ? 0.30 : 0.14),
                     lineWidth: 1
                 )
         )
+        .onHover { hovering in
+            withAnimation(.easeOut(duration: 0.14)) {
+                isHovered = hovering
+            }
+        }
     }
 }
 
 private struct LiveListeningPlaceholderView: View {
     let isPaused: Bool
     let captureSystemAudio: Bool
-    @State private var animateRing = false
+
+    @State private var innerPulse = false
+    @State private var outerPulse = false
 
     var body: some View {
-        VStack(spacing: 14) {
+        let tone: Color = isPaused ? .orange : Color.accentColor
+
+        VStack(spacing: 18) {
             ZStack {
                 Circle()
-                    .stroke(Color.accentColor.opacity(0.18), lineWidth: 2)
-                    .frame(width: 72, height: 72)
-                    .scaleEffect(animateRing && !isPaused ? 1.18 : 0.92)
-                    .opacity(animateRing && !isPaused ? 0.35 : 0.9)
+                    .stroke(tone.opacity(0.16), lineWidth: 1.5)
+                    .frame(width: 92, height: 92)
+                    .scaleEffect(outerPulse && !isPaused ? 1.24 : 0.90)
+                    .opacity(outerPulse && !isPaused ? 0.05 : 0.65)
 
                 Circle()
-                    .fill(Color.accentColor.opacity(0.12))
+                    .stroke(tone.opacity(0.28), lineWidth: 2)
+                    .frame(width: 72, height: 72)
+                    .scaleEffect(innerPulse && !isPaused ? 1.14 : 0.94)
+                    .opacity(innerPulse && !isPaused ? 0.30 : 0.90)
+
+                Circle()
+                    .fill(
+                        LinearGradient(
+                            colors: [tone.opacity(0.20), tone.opacity(0.09)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
                     .frame(width: 56, height: 56)
+                    .overlay(
+                        Circle()
+                            .strokeBorder(tone.opacity(0.32), lineWidth: 1)
+                    )
 
                 Image(systemName: isPaused ? "pause.circle.fill" : "waveform")
                     .font(.system(size: 24, weight: .semibold))
-                    .foregroundStyle(isPaused ? .orange : Color.accentColor)
+                    .foregroundStyle(tone)
             }
             .onAppear {
-                withAnimation(.easeInOut(duration: 1.4).repeatForever(autoreverses: true)) {
-                    animateRing = true
+                withAnimation(.easeInOut(duration: 1.5).repeatForever(autoreverses: true)) {
+                    innerPulse = true
+                }
+                withAnimation(.easeOut(duration: 2.1).repeatForever(autoreverses: false)) {
+                    outerPulse = true
                 }
             }
 
-            Text(isPaused ? "录音已暂停，点击右上角「继续」恢复实时转录" : "正在聆听会议发言，停顿约 1~2 秒即刻实时上屏...")
-                .font(.headline)
-                .foregroundStyle(.primary)
-                .multilineTextAlignment(.center)
+            VStack(spacing: 10) {
+                Text(isPaused ? "录音已暂停，点击右上角「继续」恢复实时转录" : "正在聆听会议发言，停顿约 1~2 秒即刻实时上屏...")
+                    .font(.headline)
+                    .foregroundStyle(.primary)
+                    .multilineTextAlignment(.center)
 
-            Text(
-                captureSystemAudio
-                    ? "已启用双轨采集：你的声音标记为蓝色「我 · 麦克风」，远端参会人标记为紫色「对方 · 系统音」。"
-                    : "当前仅采集麦克风音频，如需捕获对方声音请在停止后勾选工具栏「含系统音频」。"
+                Text(
+                    captureSystemAudio
+                        ? "已启用双轨采集：你的声音标记为蓝色「我 · 麦克风」，远端参会人标记为「对方 · 系统音」。"
+                        : "当前仅采集麦克风音频，如需捕获对方声音请在停止后勾选工具栏「含系统音频」。"
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .lineSpacing(2)
+
+                HStack(spacing: 8) {
+                    AxisBadgePill(
+                        text: "我 · 麦克风",
+                        icon: "mic.fill",
+                        color: AxisTheme.speakerColor(speakerID: "ME", source: .microphone),
+                        prominent: true
+                    )
+                    if captureSystemAudio {
+                        AxisBadgePill(
+                            text: "对方 · 系统音",
+                            icon: "speaker.wave.2.fill",
+                            color: AxisTheme.speakerColor(speakerID: "Speaker 1", source: .systemAudio),
+                            prominent: true
+                        )
+                    }
+                }
+                .padding(.top, 2)
+            }
+            .padding(.horizontal, 22)
+            .padding(.vertical, 16)
+            .frame(maxWidth: 460)
+            .axisSurfaceCard(
+                cornerRadius: 14,
+                fillOpacity: 0.85,
+                borderColor: tone.opacity(0.16),
+                shadowOpacity: 0.04
             )
-            .font(.caption)
-            .foregroundStyle(.secondary)
-            .multilineTextAlignment(.center)
-            .frame(maxWidth: 440)
         }
         .padding(24)
     }
@@ -1160,13 +1654,24 @@ struct MiniRecorderWorkspaceView: View {
             )
 
             if viewModel.isRecording {
-                AudioLevelMeterPair(
-                    micLevel: viewModel.isRecordingPaused ? 0 : viewModel.micLevel,
-                    systemLevel: viewModel.isRecordingPaused ? 0 : viewModel.systemLevel,
-                    captureSystemAudio: viewModel.captureSystemAudio,
-                    barWidth: 32,
-                    compactLabels: true
-                )
+                HStack(spacing: 4) {
+                    AxisAudioSpectrumMeter(
+                        label: "麦",
+                        level: viewModel.isRecordingPaused ? 0 : viewModel.micLevel,
+                        color: .green,
+                        barCount: 5,
+                        compact: true
+                    )
+                    if viewModel.captureSystemAudio {
+                        AxisAudioSpectrumMeter(
+                            label: "系",
+                            level: viewModel.isRecordingPaused ? 0 : viewModel.systemLevel,
+                            color: .blue,
+                            barCount: 5,
+                            compact: true
+                        )
+                    }
+                }
             }
 
             Spacer(minLength: 4)
@@ -1183,17 +1688,22 @@ struct MiniRecorderWorkspaceView: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
-        .background(Color(nsColor: .controlBackgroundColor).opacity(0.55))
+        .background(.ultraThinMaterial)
     }
 
     @ViewBuilder
     private var miniCenterContent: some View {
         if viewModel.isRecording {
             if viewModel.liveSegments.isEmpty {
-                VStack(spacing: 8) {
-                    Image(systemName: viewModel.isRecordingPaused ? "pause.circle" : "waveform")
-                        .font(.title2)
-                        .foregroundStyle(viewModel.isRecordingPaused ? .orange : Color.accentColor)
+                VStack(spacing: 10) {
+                    ZStack {
+                        Circle()
+                            .fill((viewModel.isRecordingPaused ? Color.orange : Color.accentColor).opacity(0.12))
+                            .frame(width: 44, height: 44)
+                        Image(systemName: viewModel.isRecordingPaused ? "pause.circle" : "waveform")
+                            .font(.title3.weight(.semibold))
+                            .foregroundStyle(viewModel.isRecordingPaused ? .orange : Color.accentColor)
+                    }
                     Text(viewModel.isRecordingPaused ? "录音已暂停" : "正在聆听会议发言，停顿 1~2 秒实时上屏...")
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -1228,7 +1738,7 @@ struct MiniRecorderWorkspaceView: View {
                 }
             }
         } else {
-            VStack(spacing: 12) {
+            VStack(spacing: 14) {
                 if viewModel.isBusy {
                     ProgressView()
                         .controlSize(.regular)
@@ -1247,14 +1757,33 @@ struct MiniRecorderWorkspaceView: View {
                     Button {
                         viewModel.toggleRecording()
                     } label: {
-                        Label("开始录音", systemImage: "record.circle.fill")
-                            .font(.headline)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 6)
+                        HStack(spacing: 8) {
+                            Image(systemName: "record.circle.fill")
+                                .font(.system(size: 16, weight: .semibold))
+                            Text("开始录音")
+                                .font(.headline.weight(.semibold))
+                        }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 24)
+                        .padding(.vertical, 11)
+                        .background(
+                            LinearGradient(
+                                colors: [
+                                    Color(red: 0.95, green: 0.24, blue: 0.25),
+                                    Color(red: 0.80, green: 0.13, blue: 0.22)
+                                ],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            ),
+                            in: Capsule()
+                        )
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(Color.white.opacity(0.24), lineWidth: 0.8)
+                        )
+                        .shadow(color: Color.red.opacity(0.32), radius: 10, x: 0, y: 4)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.red)
-                    .controlSize(.large)
+                    .buttonStyle(.plain)
 
                     Toggle("同时捕获系统音频（对方声音）", isOn: $viewModel.captureSystemAudio)
                         .toggleStyle(.checkbox)
@@ -1268,21 +1797,29 @@ struct MiniRecorderWorkspaceView: View {
 
     private func miniSubtitleRow(_ seg: TranscriptSegment) -> some View {
         let isMic = seg.source == .microphone || seg.speakerID == "ME"
-        let tagColor: Color = isMic ? .blue : .purple
+        let speakerColor = AxisTheme.speakerColor(speakerID: seg.speakerID, source: seg.source)
         let tagLabel = isMic ? "我" : (seg.speakerID.isEmpty ? "对方" : seg.speakerID)
 
-        return HStack(alignment: .top, spacing: 6) {
+        return HStack(alignment: .top, spacing: 7) {
+            AxisSpeakerAvatar(
+                displayName: tagLabel,
+                speakerID: seg.speakerID,
+                source: seg.source,
+                size: 18
+            )
+            .padding(.top, 1)
+
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 5) {
+                    Text(tagLabel)
+                        .font(.system(size: 10, weight: .semibold))
+                        .padding(.horizontal, 5.5)
+                        .padding(.vertical, 1)
+                        .background(speakerColor.opacity(0.14), in: Capsule())
+                        .foregroundStyle(speakerColor)
                     Text(seg.formattedTimestamp)
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(.secondary)
-                    Text(tagLabel)
-                        .font(.system(size: 10, weight: .semibold))
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1)
-                        .background(tagColor.opacity(0.15), in: Capsule())
-                        .foregroundStyle(tagColor)
                 }
                 Text(seg.text)
                     .font(.caption)
@@ -1293,20 +1830,30 @@ struct MiniRecorderWorkspaceView: View {
             Spacer(minLength: 4)
 
             Button {
-                viewModel.toggleLiveSegmentStar(seg.id)
+                withAnimation(.spring(response: 0.26, dampingFraction: 0.58)) {
+                    viewModel.toggleLiveSegmentStar(seg.id)
+                }
             } label: {
                 Image(systemName: seg.isStarred ? "star.fill" : "star")
                     .font(.caption)
                     .foregroundStyle(seg.isStarred ? .orange : .secondary)
+                    .symbolEffect(.bounce, value: seg.isStarred)
             }
             .buttonStyle(.plain)
             .padding(.top, 2)
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 6)
+        .padding(.horizontal, 9)
+        .padding(.vertical, 7)
         .background(
-            (seg.isStarred ? Color.orange.opacity(0.08) : tagColor.opacity(0.06)),
-            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+            (seg.isStarred ? Color.orange.opacity(0.09) : speakerColor.opacity(0.055)),
+            in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .strokeBorder(
+                    seg.isStarred ? Color.orange.opacity(0.32) : speakerColor.opacity(0.16),
+                    lineWidth: 0.8
+                )
         )
     }
 
@@ -1356,19 +1903,19 @@ struct MiniRecorderWorkspaceView: View {
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 5)
-            .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
+            .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
             .overlay(
-                RoundedRectangle(cornerRadius: 6)
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
                     .strokeBorder(Color.secondary.opacity(0.16), lineWidth: 1)
             )
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
-        .background(Color(nsColor: .controlBackgroundColor).opacity(0.45))
+        .background(.ultraThinMaterial)
     }
 }
 
-// MARK: - Shared Recording Pulse & Audio Level Components
+// MARK: - Shared Recording Pulse Indicator
 
 private struct RecordingPulseIndicator: View {
     let isRecording: Bool
@@ -1430,40 +1977,6 @@ private struct RecordingPulseIndicator: View {
                     .font(.callout.monospacedDigit().weight(.semibold))
                     .foregroundStyle(.red)
             }
-        }
-    }
-}
-
-private struct AudioLevelMeterPair: View {
-    let micLevel: Float
-    let systemLevel: Float
-    let captureSystemAudio: Bool
-    var barWidth: CGFloat = 52
-    var compactLabels: Bool = false
-
-    var body: some View {
-        HStack(spacing: 8) {
-            levelMeter(label: compactLabels ? "麦" : "麦克风", level: micLevel, color: .green)
-            if captureSystemAudio {
-                levelMeter(label: compactLabels ? "系" : "系统音", level: systemLevel, color: .blue)
-            }
-        }
-    }
-
-    private func levelMeter(label: String, level: Float, color: Color) -> some View {
-        HStack(spacing: 4) {
-            Text(label)
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-            GeometryReader { geo in
-                ZStack(alignment: .leading) {
-                    Capsule().fill(Color.secondary.opacity(0.2))
-                    Capsule()
-                        .fill(color)
-                        .frame(width: max(2, geo.size.width * CGFloat(min(1, max(0, level)))))
-                }
-            }
-            .frame(width: barWidth, height: 6)
         }
     }
 }

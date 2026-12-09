@@ -631,7 +631,7 @@ private actor MockLLMEngine: LLMEngine {
 
     // 4) 品牌与旧版 JSON 配置向后兼容解码验证
     #expect(MeetingAgentCoreVersion.appName == "axis-meeting")
-    #expect(MeetingAgentCoreVersion.current == "1.0.0")
+    #expect(MeetingAgentCoreVersion.current == "1.0.1")
 
     let legacySettingsJSON = """
     {"llmBackend":"anthropic_api","apiBaseURL":"http://127.0.0.1:1234","apiModelName":"axis_model"}

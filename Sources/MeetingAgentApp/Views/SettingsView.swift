@@ -121,12 +121,17 @@ struct SettingsView: View {
             HStack(spacing: 12) {
                 ZStack {
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(Color.accentColor.opacity(0.14))
+                        .fill(AxisTheme.brandGradient)
                         .frame(width: 38, height: 38)
+                        .shadow(color: Color.accentColor.opacity(0.24), radius: 6, x: 0, y: 2)
                     Image(systemName: "slider.horizontal.3")
-                        .font(.system(size: 17, weight: .semibold))
-                        .foregroundStyle(Color.accentColor)
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(.white)
                 }
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(.white.opacity(0.22), lineWidth: 1)
+                )
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text("axis-meeting 系统与模型设置")
@@ -143,47 +148,34 @@ struct SettingsView: View {
                 statusSummaryPill
             }
 
-            HStack(spacing: 8) {
+            HStack(spacing: 4) {
                 ForEach(SettingsTab.allCases) { tab in
-                    let isSelected = selectedTab == tab
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.15)) {
+                    SettingsTabPill(
+                        tab: tab,
+                        isSelected: selectedTab == tab
+                    ) {
+                        withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) {
                             selectedTab = tab
                         }
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: tab.icon)
-                                .font(.system(size: 12, weight: .semibold))
-                            Text(tab.rawValue)
-                                .font(.callout.weight(isSelected ? .semibold : .medium))
-                        }
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 7)
-                        .padding(.horizontal, 12)
-                        .background(
-                            isSelected
-                                ? Color.accentColor.opacity(0.16)
-                                : Color(nsColor: .controlBackgroundColor),
-                            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .strokeBorder(
-                                    isSelected ? Color.accentColor.opacity(0.55) : Color.secondary.opacity(0.16),
-                                    lineWidth: 1
-                                )
-                        )
-                        .foregroundStyle(isSelected ? Color.accentColor : .primary)
-                        .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
                 }
             }
+            .padding(4)
+            .background(Color.primary.opacity(0.045), in: Capsule())
+            .overlay(
+                Capsule()
+                    .strokeBorder(Color.primary.opacity(0.07), lineWidth: 1)
+            )
         }
         .padding(.horizontal, 20)
         .padding(.top, 16)
         .padding(.bottom, 12)
-        .background(Color(nsColor: .controlBackgroundColor).opacity(0.45))
+        .background(
+            ZStack {
+                Color(nsColor: .controlBackgroundColor).opacity(0.55)
+                AxisTheme.subtleHeroGradient.opacity(0.55)
+            }
+        )
     }
 
     private var statusSummaryPill: some View {
@@ -201,8 +193,11 @@ struct SettingsView: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 5)
-        .background(Color(nsColor: .controlBackgroundColor), in: Capsule())
-        .overlay(Capsule().strokeBorder(Color.secondary.opacity(0.18), lineWidth: 1))
+        .axisSurfaceCard(
+            cornerRadius: 999,
+            borderColor: Color.primary.opacity(0.10),
+            shadowOpacity: 0.04
+        )
     }
 
     private var activeLLMShortSummary: String {
@@ -299,58 +294,19 @@ struct SettingsView: View {
         badge: String
     ) -> some View {
         let isSelected = viewModel.settings.llmBackend == kind
-        return Button {
+        return BackendModeCardButton(
+            title: title,
+            subtitle: subtitle,
+            icon: icon,
+            badge: badge,
+            isSelected: isSelected
+        ) {
             guard viewModel.settings.llmBackend != kind else { return }
-            viewModel.settings.llmBackend = kind
-            viewModel.saveSettings()
-        } label: {
-            VStack(alignment: .leading, spacing: 7) {
-                HStack(spacing: 7) {
-                    Image(systemName: icon)
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(isSelected ? Color.accentColor : .secondary)
-                    Text(title)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(2)
-                        .minimumScaleFactor(0.9)
-                    Spacer(minLength: 4)
-                    Text(badge)
-                        .font(.system(size: 10, weight: .semibold))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(
-                            isSelected ? Color.accentColor.opacity(0.2) : Color.secondary.opacity(0.12),
-                            in: Capsule()
-                        )
-                        .foregroundStyle(isSelected ? Color.accentColor : .secondary)
-                }
-
-                Text(subtitle)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
-                    .multilineTextAlignment(.leading)
-                    .fixedSize(horizontal: false, vertical: true)
+            withAnimation(.easeOut(duration: 0.16)) {
+                viewModel.settings.llmBackend = kind
+                viewModel.saveSettings()
             }
-            .padding(12)
-            .frame(maxWidth: .infinity, minHeight: 74, alignment: .topLeading)
-            .background(
-                isSelected
-                    ? Color.accentColor.opacity(0.09)
-                    : Color(nsColor: .textBackgroundColor).opacity(0.65),
-                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(
-                        isSelected ? Color.accentColor : Color.secondary.opacity(0.18),
-                        lineWidth: isSelected ? 1.5 : 1
-                    )
-            )
-            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
     }
 
     private var apiConfigurationCard: some View {
@@ -371,41 +327,13 @@ struct SettingsView: View {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
                             ForEach(apiPresets) { preset in
-                                let active = isPresetMatched(preset)
-                                Button {
+                                APIPresetChipButton(
+                                    title: preset.title,
+                                    subtitle: preset.subtitle,
+                                    isActive: isPresetMatched(preset)
+                                ) {
                                     applyPreset(preset)
-                                } label: {
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        HStack(spacing: 4) {
-                                            if active {
-                                                Image(systemName: "checkmark.circle.fill")
-                                                    .font(.system(size: 10))
-                                                    .foregroundStyle(Color.accentColor)
-                                            }
-                                            Text(preset.title)
-                                                .font(.caption.weight(.semibold))
-                                        }
-                                        Text(preset.subtitle)
-                                            .font(.system(size: 10))
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 6)
-                                    .background(
-                                        active
-                                            ? Color.accentColor.opacity(0.15)
-                                            : Color(nsColor: .textBackgroundColor),
-                                        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    )
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                            .strokeBorder(
-                                                active ? Color.accentColor : Color.secondary.opacity(0.2),
-                                                lineWidth: 1
-                                            )
-                                    )
                                 }
-                                .buttonStyle(.plain)
                             }
                         }
                     }
@@ -1092,10 +1020,16 @@ struct SettingsView: View {
         @ViewBuilder content: () -> Content
     ) -> some View {
         VStack(alignment: .leading, spacing: 14) {
-            HStack(alignment: .center, spacing: 8) {
-                Image(systemName: icon)
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(Color.accentColor)
+            HStack(alignment: .center, spacing: 10) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(Color.accentColor.opacity(0.13))
+                        .frame(width: 28, height: 28)
+                    Image(systemName: icon)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(Color.accentColor)
+                }
+
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title)
                         .font(.subheadline.weight(.semibold))
@@ -1110,13 +1044,24 @@ struct SettingsView: View {
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .topLeading)
-        .background(
-            Color(nsColor: .controlBackgroundColor),
-            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+        .axisSurfaceCard(
+            cornerRadius: AxisTheme.cardCornerRadius,
+            fillOpacity: 1.0,
+            borderColor: Color.primary.opacity(0.08),
+            borderWidth: 1,
+            shadowOpacity: 0.05
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(Color.secondary.opacity(0.14), lineWidth: 1)
+            RoundedRectangle(cornerRadius: AxisTheme.cardCornerRadius, style: .continuous)
+                .strokeBorder(
+                    LinearGradient(
+                        colors: [.white.opacity(0.18), .clear],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    ),
+                    lineWidth: 0.75
+                )
+                .allowsHitTesting(false)
         )
     }
 
@@ -1170,5 +1115,205 @@ struct SettingsView: View {
         }
         viewModel.apiConnectionStatus = ""
         viewModel.saveSettings()
+    }
+}
+
+// MARK: - Interactive Subviews
+
+private struct SettingsTabPill: View {
+    let tab: SettingsView.SettingsTab
+    let isSelected: Bool
+    let action: () -> Void
+
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                Image(systemName: tab.icon)
+                    .font(.system(size: 12, weight: .semibold))
+                Text(tab.rawValue)
+                    .font(.callout.weight(isSelected ? .semibold : .medium))
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 7)
+            .padding(.horizontal, 12)
+            .background {
+                if isSelected {
+                    Capsule()
+                        .fill(Color(nsColor: .controlBackgroundColor))
+                        .overlay(
+                            Capsule()
+                                .fill(AxisTheme.brandGradient.opacity(0.11))
+                        )
+                        .shadow(color: .black.opacity(0.08), radius: 4, x: 0, y: 1.5)
+                } else {
+                    Capsule()
+                        .fill(Color.primary.opacity(isHovered ? 0.055 : 0.0))
+                }
+            }
+            .overlay(
+                Capsule()
+                    .strokeBorder(
+                        isSelected
+                            ? Color.accentColor.opacity(0.45)
+                            : Color.primary.opacity(isHovered ? 0.08 : 0.0),
+                        lineWidth: 1
+                    )
+            )
+            .foregroundStyle(isSelected ? Color.accentColor : (isHovered ? .primary : .secondary))
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            withAnimation(.easeOut(duration: 0.14)) {
+                isHovered = hovering
+            }
+        }
+    }
+}
+
+private struct BackendModeCardButton: View {
+    let title: String
+    let subtitle: String
+    let icon: String
+    let badge: String
+    let isSelected: Bool
+    let action: () -> Void
+
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(
+                                isSelected
+                                    ? AnyShapeStyle(AxisTheme.brandGradient.opacity(0.18))
+                                    : AnyShapeStyle(Color.secondary.opacity(isHovered ? 0.14 : 0.09))
+                            )
+                            .frame(width: 24, height: 24)
+                        Image(systemName: icon)
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(isSelected ? Color.accentColor : (isHovered ? .primary : .secondary))
+                    }
+
+                    Text(title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                        .minimumScaleFactor(0.9)
+
+                    Spacer(minLength: 4)
+
+                    AxisBadgePill(
+                        text: badge,
+                        color: isSelected ? .accentColor : .secondary,
+                        prominent: isSelected
+                    )
+                }
+
+                Text(subtitle)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, minHeight: 78, alignment: .topLeading)
+            .background {
+                let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+                ZStack {
+                    shape.fill(
+                        Color(nsColor: .textBackgroundColor)
+                            .opacity(isSelected ? 0.90 : (isHovered ? 0.92 : 0.62))
+                    )
+                    if isSelected {
+                        shape.fill(AxisTheme.brandGradient.opacity(0.11))
+                    } else if isHovered {
+                        shape.fill(Color.primary.opacity(0.025))
+                    }
+                }
+                .shadow(
+                    color: isSelected
+                        ? Color.accentColor.opacity(0.14)
+                        : .black.opacity(isHovered ? 0.045 : 0.015),
+                    radius: isSelected ? 6 : 4,
+                    x: 0,
+                    y: isSelected ? 2 : 1
+                )
+            }
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(
+                        isSelected
+                            ? AnyShapeStyle(AxisTheme.brandGradient.opacity(0.85))
+                            : AnyShapeStyle(Color.primary.opacity(isHovered ? 0.18 : 0.09)),
+                        lineWidth: isSelected ? 1.5 : 1
+                    )
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            withAnimation(.easeOut(duration: 0.15)) {
+                isHovered = hovering
+            }
+        }
+    }
+}
+
+private struct APIPresetChipButton: View {
+    let title: String
+    let subtitle: String
+    let isActive: Bool
+    let action: () -> Void
+
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 4) {
+                    if isActive {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 10))
+                            .foregroundStyle(Color.accentColor)
+                    }
+                    Text(title)
+                        .font(.caption.weight(.semibold))
+                }
+                Text(subtitle)
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(
+                isActive
+                    ? Color.accentColor.opacity(0.14)
+                    : Color(nsColor: .textBackgroundColor).opacity(isHovered ? 0.95 : 0.78),
+                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(
+                        isActive
+                            ? Color.accentColor.opacity(0.75)
+                            : Color.primary.opacity(isHovered ? 0.20 : 0.11),
+                        lineWidth: isActive ? 1.2 : 1
+                    )
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            withAnimation(.easeOut(duration: 0.12)) {
+                isHovered = hovering
+            }
+        }
     }
 }

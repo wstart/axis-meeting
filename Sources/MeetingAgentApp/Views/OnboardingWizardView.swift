@@ -37,21 +37,20 @@ struct OnboardingWizardView: View {
     // MARK: - Top Welcome Header
 
     private var welcomeHeader: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 14) {
             ZStack {
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(
-                        LinearGradient(
-                            colors: [Color.accentColor.opacity(0.22), Color.blue.opacity(0.12)],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        )
-                    )
+                    .fill(AxisTheme.brandGradient)
                     .frame(width: 44, height: 44)
-                Image(systemName: "waveform.circle.fill")
-                    .font(.system(size: 24, weight: .semibold))
-                    .foregroundStyle(Color.accentColor)
+                    .shadow(color: Color.accentColor.opacity(0.24), radius: 7, x: 0, y: 2)
+                Image(systemName: "waveform")
+                    .font(.system(size: 20, weight: .semibold))
+                    .foregroundStyle(.white)
             }
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(.white.opacity(0.22), lineWidth: 1)
+            )
 
             VStack(alignment: .leading, spacing: 3) {
                 Text("欢迎使用 axis-meeting")
@@ -69,27 +68,44 @@ struct OnboardingWizardView: View {
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 14)
-        .background(Color(nsColor: .controlBackgroundColor).opacity(0.5))
+        .background(
+            ZStack {
+                Color(nsColor: .controlBackgroundColor).opacity(0.55)
+                AxisTheme.subtleHeroGradient
+            }
+        )
     }
 
     private var readinessPill: some View {
-        let readyCount = (viewModel.micPermissionGranted ? 1 : 0)
-            + (downloads.fluidAudioStatus.senseVoiceReady || viewModel.settings.transcriptionBackend == .appleSpeech ? 1 : 0)
-            + (viewModel.apiConnectionStatus.contains("成功") || viewModel.apiConnectionStatus.contains("已发现") ? 1 : 0)
+        let step1Done = viewModel.micPermissionGranted
+        let step2Done = downloads.fluidAudioStatus.senseVoiceReady || viewModel.settings.transcriptionBackend == .appleSpeech
+        let step3Done = viewModel.apiConnectionStatus.contains("成功") || viewModel.apiConnectionStatus.contains("已发现")
+        let stepStates = [step1Done, step2Done, step3Done]
+        let readyCount = stepStates.filter { $0 }.count
         let allReady = readyCount == 3
 
-        return HStack(spacing: 5) {
-            Circle()
-                .fill(allReady ? Color.green : Color.accentColor)
-                .frame(width: 7, height: 7)
+        return HStack(spacing: 8) {
+            HStack(spacing: 3.5) {
+                ForEach(Array(stepStates.enumerated()), id: \.offset) { _, done in
+                    Capsule()
+                        .fill(done ? Color.green : Color.secondary.opacity(0.24))
+                        .frame(width: done ? 13 : 8, height: 5)
+                }
+            }
+            .animation(.spring(response: 0.28, dampingFraction: 0.78), value: stepStates)
+
             Text(allReady ? "3/3 已就绪" : "就绪度 \(readyCount)/3")
                 .font(.caption2.weight(.semibold))
                 .monospacedDigit()
+                .foregroundStyle(allReady ? .green : .primary)
         }
-        .padding(.horizontal, 9)
-        .padding(.vertical, 5)
-        .background(Color(nsColor: .controlBackgroundColor), in: Capsule())
-        .overlay(Capsule().strokeBorder(Color.secondary.opacity(0.2), lineWidth: 1))
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .axisSurfaceCard(
+            cornerRadius: 999,
+            borderColor: allReady ? Color.green.opacity(0.35) : Color.primary.opacity(0.10),
+            shadowOpacity: 0.04
+        )
     }
 
     // MARK: - Step 1: Audio Permissions
@@ -100,7 +116,8 @@ struct OnboardingWizardView: View {
             title: "音频采集权限",
             icon: "mic.fill",
             badgeText: viewModel.micPermissionGranted ? "麦克风已授权" : "待授权麦克风",
-            badgeColor: viewModel.micPermissionGranted ? .green : .orange
+            badgeColor: viewModel.micPermissionGranted ? .green : .orange,
+            isCompleted: viewModel.micPermissionGranted
         ) {
             VStack(alignment: .leading, spacing: 10) {
                 Text("系统音频说明（首次勾选含系统音频开录时由 macOS 弹窗授权，免装虚拟声卡）")
@@ -157,7 +174,8 @@ struct OnboardingWizardView: View {
             title: "离线实时转录模型 (SenseVoice ANE)",
             icon: "waveform.badge.mic",
             badgeText: isReady ? "已就绪" : (usingAppleFallback ? "已切 Apple 语音" : "待下载"),
-            badgeColor: isReady ? .green : (usingAppleFallback ? .blue : .orange)
+            badgeColor: isReady ? .green : (usingAppleFallback ? .blue : .orange),
+            isCompleted: isReady || usingAppleFallback
         ) {
             VStack(alignment: .leading, spacing: 10) {
                 if isReady {
@@ -244,7 +262,8 @@ struct OnboardingWizardView: View {
             title: "大模型总结引擎 (\(endpointDisplay.isEmpty ? "未配置" : endpointDisplay))",
             icon: "sparkles",
             badgeText: isSuccess ? "连通正常" : (isError ? "连接异常" : "可测试"),
-            badgeColor: isSuccess ? .green : (isError ? .red : .secondary)
+            badgeColor: isSuccess ? .green : (isError ? .red : .secondary),
+            isCompleted: isSuccess
         ) {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 6) {
@@ -334,19 +353,39 @@ struct OnboardingWizardView: View {
         icon: String,
         badgeText: String,
         badgeColor: Color,
+        isCompleted: Bool,
         @ViewBuilder content: () -> Content
     ) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
-                Text("\(step)")
-                    .font(.caption2.bold().monospacedDigit())
-                    .frame(width: 20, height: 20)
-                    .background(Color.accentColor.opacity(0.16), in: Circle())
-                    .foregroundStyle(Color.accentColor)
+                ZStack {
+                    if isCompleted {
+                        Circle()
+                            .fill(
+                                LinearGradient(
+                                    colors: [Color.green, Color(red: 0.14, green: 0.68, blue: 0.34)],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                )
+                            )
+                            .shadow(color: Color.green.opacity(0.28), radius: 3, x: 0, y: 1)
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 10.5, weight: .bold))
+                            .foregroundStyle(.white)
+                    } else {
+                        Circle()
+                            .fill(Color.accentColor.opacity(0.15))
+                        Text("\(step)")
+                            .font(.caption2.bold().monospacedDigit())
+                            .foregroundStyle(Color.accentColor)
+                    }
+                }
+                .frame(width: 22, height: 22)
+                .animation(.spring(response: 0.28, dampingFraction: 0.78), value: isCompleted)
 
                 Image(systemName: icon)
                     .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(Color.accentColor)
+                    .foregroundStyle(isCompleted ? .green : Color.accentColor)
 
                 Text(title)
                     .font(.subheadline.weight(.semibold))
@@ -355,25 +394,23 @@ struct OnboardingWizardView: View {
 
                 Spacer(minLength: 6)
 
-                Text(badgeText)
-                    .font(.system(size: 10, weight: .semibold))
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(badgeColor.opacity(0.14), in: Capsule())
-                    .foregroundStyle(badgeColor)
+                AxisBadgePill(
+                    text: badgeText,
+                    color: badgeColor,
+                    prominent: isCompleted || badgeColor != .secondary
+                )
             }
 
             content()
         }
-        .padding(13)
+        .padding(14)
         .frame(maxWidth: .infinity, alignment: .topLeading)
-        .background(
-            Color(nsColor: .controlBackgroundColor),
-            in: RoundedRectangle(cornerRadius: 11, style: .continuous)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 11, style: .continuous)
-                .strokeBorder(Color.secondary.opacity(0.15), lineWidth: 1)
+        .axisSurfaceCard(
+            cornerRadius: AxisTheme.cardCornerRadius,
+            fillOpacity: 1.0,
+            borderColor: isCompleted ? Color.green.opacity(0.28) : Color.primary.opacity(0.08),
+            borderWidth: 1,
+            shadowOpacity: isCompleted ? 0.055 : 0.04
         )
     }
 }

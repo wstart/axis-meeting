@@ -11,6 +11,7 @@ struct TranscriptPaneView: View {
     @State private var loadedRecordID: UUID?
     @State private var editingTitle: String = ""
     @FocusState private var isTitleFocused: Bool
+    @State private var isTitleHovered: Bool = false
     @State private var editingSpeakerID: String?
     @State private var speakerAliasDraft: String = ""
 
@@ -120,34 +121,80 @@ struct TranscriptPaneView: View {
     // MARK: - Header (Auto-save Title & Metadata)
 
     private var headerSection: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            TextField("会议主题", text: $editingTitle)
-                .font(.title3.bold())
-                .textFieldStyle(.plain)
-                .focused($isTitleFocused)
-                .onSubmit {
-                    commitTitleIfNeeded()
-                }
-                .onChange(of: isTitleFocused) { _, focused in
-                    if !focused {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                TextField("会议主题", text: $editingTitle)
+                    .font(.title3.bold())
+                    .textFieldStyle(.plain)
+                    .focused($isTitleFocused)
+                    .onSubmit {
                         commitTitleIfNeeded()
                     }
-                }
+                    .onChange(of: isTitleFocused) { _, focused in
+                        if !focused {
+                            commitTitleIfNeeded()
+                        }
+                    }
+
+                Image(systemName: "pencil")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(isTitleFocused ? Color.accentColor : .secondary)
+                    .opacity((isTitleHovered || isTitleFocused) ? 0.9 : 0.28)
+                    .allowsHitTesting(false)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(
+                RoundedRectangle(cornerRadius: AxisTheme.innerCornerRadius, style: .continuous)
+                    .fill(
+                        isTitleFocused
+                            ? Color.accentColor.opacity(0.06)
+                            : (isTitleHovered ? Color.primary.opacity(0.04) : Color.clear)
+                    )
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: AxisTheme.innerCornerRadius, style: .continuous)
+                    .strokeBorder(
+                        isTitleFocused
+                            ? Color.accentColor.opacity(0.35)
+                            : (isTitleHovered ? Color.primary.opacity(0.09) : Color.clear),
+                        lineWidth: 1
+                    )
+            )
+            .onHover { hovering in
+                isTitleHovered = hovering
+            }
+            .animation(.easeOut(duration: 0.14), value: isTitleHovered || isTitleFocused)
+            .padding(.horizontal, -8)
 
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 10) {
-                    Label(record.createdAt.formatted(date: .abbreviated, time: .shortened), systemImage: "calendar")
-                    Label(TranscriptSegment.formatTime(record.duration), systemImage: "clock")
-                    Label("\(record.segments.count) 段", systemImage: "text.bubble")
+                HStack(spacing: 6) {
+                    AxisBadgePill(
+                        text: record.createdAt.formatted(date: .abbreviated, time: .shortened),
+                        icon: "calendar",
+                        color: .secondary
+                    )
+                    AxisBadgePill(
+                        text: TranscriptSegment.formatTime(record.duration),
+                        icon: "clock",
+                        color: .secondary
+                    )
+                    AxisBadgePill(
+                        text: "\(record.segments.count) 段",
+                        icon: "text.bubble",
+                        color: .blue
+                    )
                     if record.segments.contains(where: \.isStarred) {
-                        Label("\(record.segments.filter(\.isStarred).count) 标星", systemImage: "star.fill")
-                            .foregroundStyle(.orange)
+                        AxisBadgePill(
+                            text: "\(record.segments.filter(\.isStarred).count) 标星",
+                            icon: "star.fill",
+                            color: .orange,
+                            prominent: true
+                        )
                     }
                 }
-                .lineLimit(1)
-                .font(.caption)
-                .foregroundStyle(.secondary)
             }
+            .fixedSize(horizontal: false, vertical: true)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 11)
@@ -163,23 +210,39 @@ struct TranscriptPaneView: View {
             ? scrubValue
             : (isLoaded ? min(playback.currentTime, totalDuration) : 0)
 
-        return VStack(spacing: 6) {
-            HStack(spacing: 8) {
+        return VStack(spacing: 8) {
+            HStack(spacing: 10) {
                 Button {
                     playback.togglePlayPause(path: audioPath)
                 } label: {
-                    Image(systemName: isPlayingCurrent ? "pause.circle.fill" : "play.circle.fill")
-                        .font(.system(size: 22))
-                        .foregroundStyle(Color.accentColor)
+                    ZStack {
+                        Circle()
+                            .fill(AxisTheme.brandGradient)
+                            .frame(width: 28, height: 28)
+                            .shadow(
+                                color: Color.accentColor.opacity(isPlayingCurrent ? 0.35 : 0.18),
+                                radius: isPlayingCurrent ? 5 : 2.5,
+                                x: 0,
+                                y: 1.5
+                            )
+                        Image(systemName: isPlayingCurrent ? "pause.fill" : "play.fill")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundStyle(.white)
+                            .offset(x: isPlayingCurrent ? 0 : 1)
+                    }
                 }
                 .buttonStyle(.plain)
                 .help(isPlayingCurrent ? "暂停回放" : "播放会议原声")
 
                 Text("\(TranscriptSegment.formatTime(displayedTime)) / \(TranscriptSegment.formatTime(totalDuration))")
-                    .font(.caption.monospacedDigit())
+                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                    .monospacedDigit()
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .fixedSize(horizontal: true, vertical: false)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(Color.primary.opacity(0.045), in: Capsule())
 
                 Slider(
                     value: Binding(
@@ -197,12 +260,13 @@ struct TranscriptPaneView: View {
                     }
                 )
                 .controlSize(.small)
+                .tint(Color.accentColor)
             }
 
             ViewThatFits(in: .horizontal) {
                 // 宽屏单行排版
                 HStack(spacing: 6) {
-                    playbackRatePills(pillHorizontalPadding: 6, spacing: 4)
+                    playbackRatePills(pillHorizontalPadding: 7, spacing: 3)
                     Spacer(minLength: 8)
                     revealAudioButton
                     retranscribeButton(title: "重新转写")
@@ -210,7 +274,7 @@ struct TranscriptPaneView: View {
 
                 // 小屏紧凑排版（320~420pt）
                 HStack(spacing: 4) {
-                    playbackRatePills(pillHorizontalPadding: 4.5, spacing: 3)
+                    playbackRatePills(pillHorizontalPadding: 5, spacing: 2)
                     Spacer(minLength: 4)
                     revealAudioButton
                     retranscribeButton(title: "重转")
@@ -226,7 +290,10 @@ struct TranscriptPaneView: View {
                         }
                     } label: {
                         Label(formatRate(playback.playbackRate), systemImage: "speedometer")
-                            .font(.caption2.monospacedDigit())
+                            .font(.caption2.monospacedDigit().weight(.medium))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(Color.primary.opacity(0.05), in: Capsule())
                     }
                     .menuStyle(.borderlessButton)
                     .fixedSize()
@@ -237,9 +304,16 @@ struct TranscriptPaneView: View {
                 }
             }
         }
-        .padding(.horizontal, 14)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .axisSurfaceCard(
+            cornerRadius: 10,
+            fillOpacity: 0.96,
+            borderColor: isPlayingCurrent ? Color.accentColor.opacity(0.28) : Color.primary.opacity(0.08),
+            shadowOpacity: 0.03
+        )
+        .padding(.horizontal, 12)
         .padding(.vertical, 8)
-        .background(Color(nsColor: .controlBackgroundColor).opacity(0.5))
     }
 
     private func playbackRatePills(pillHorizontalPadding: CGFloat, spacing: CGFloat) -> some View {
@@ -254,16 +328,25 @@ struct TranscriptPaneView: View {
                         .lineLimit(1)
                         .fixedSize()
                         .padding(.horizontal, pillHorizontalPadding)
-                        .padding(.vertical, 2)
+                        .padding(.vertical, 2.5)
                         .background(
-                            isSelected ? Color.accentColor.opacity(0.18) : Color.secondary.opacity(0.1),
+                            isSelected ? Color.accentColor.opacity(0.18) : Color.clear,
                             in: Capsule()
+                        )
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(
+                                    isSelected ? Color.accentColor.opacity(0.35) : Color.clear,
+                                    lineWidth: 0.75
+                                )
                         )
                         .foregroundStyle(isSelected ? Color.accentColor : .secondary)
                 }
                 .buttonStyle(.plain)
             }
         }
+        .padding(2)
+        .background(Color.primary.opacity(0.045), in: Capsule())
         .fixedSize(horizontal: true, vertical: false)
     }
 
@@ -526,15 +609,21 @@ struct TranscriptPaneView: View {
 
                     ForEach(record.uniqueSpeakerIDs, id: \.self) { speakerID in
                         let isSelected = selectedSpeakerFilter == speakerID
-                        HStack(spacing: 4) {
+                        let speakerSource: AudioTrackSource = speakerID == "ME" ? .microphone : .systemAudio
+                        let speakerColor = AxisTheme.speakerColor(speakerID: speakerID, source: speakerSource)
+                        HStack(spacing: 5) {
                             Button {
                                 selectedSpeakerFilter = isSelected ? nil : speakerID
                             } label: {
-                                HStack(spacing: 4) {
-                                    Image(systemName: speakerID == "ME" ? "person.fill" : "person.2.fill")
-                                        .font(.caption2)
+                                HStack(spacing: 5) {
+                                    AxisSpeakerAvatar(
+                                        displayName: record.resolvedSpeakerName(for: speakerID),
+                                        speakerID: speakerID,
+                                        source: speakerSource,
+                                        size: 16
+                                    )
                                     Text(record.resolvedSpeakerName(for: speakerID))
-                                        .font(.caption.weight(isSelected ? .semibold : .regular))
+                                        .font(.caption.weight(isSelected ? .semibold : .medium))
                                 }
                             }
                             .buttonStyle(.plain)
@@ -552,13 +641,21 @@ struct TranscriptPaneView: View {
                             .buttonStyle(.plain)
                             .help("重命名说话人（导出 Markdown 时全局生效）")
                         }
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
+                        .padding(.leading, 5)
+                        .padding(.trailing, 7)
+                        .padding(.vertical, 3.5)
                         .background(
-                            isSelected ? Color.accentColor.opacity(0.22) : Color.accentColor.opacity(0.09),
+                            isSelected ? speakerColor.opacity(0.18) : speakerColor.opacity(0.08),
                             in: Capsule()
                         )
-                        .foregroundStyle(isSelected ? Color.accentColor : .primary)
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(
+                                    speakerColor.opacity(isSelected ? 0.42 : 0.16),
+                                    lineWidth: 0.75
+                                )
+                        )
+                        .foregroundStyle(isSelected ? speakerColor : .primary)
                     }
 
                     Button {
@@ -611,9 +708,16 @@ struct TranscriptPaneView: View {
                     .fixedSize()
                 }
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
-            .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
+            .padding(.horizontal, 9)
+            .padding(.vertical, 6)
+            .background(
+                Color(nsColor: .textBackgroundColor).opacity(0.85),
+                in: RoundedRectangle(cornerRadius: AxisTheme.innerCornerRadius, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: AxisTheme.innerCornerRadius, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.09), lineWidth: 0.8)
+            )
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
@@ -659,153 +763,43 @@ struct TranscriptPaneView: View {
             && playback.currentTime <= max(seg.endTime, seg.startTime + 0.4)
         let isHovered = hoveredSegmentID == seg.id
         let isEditing = editingSegmentID == seg.id
+        let speakerName = record.resolvedSpeakerName(for: seg.speakerID)
+        let speakerColor = AxisTheme.speakerColor(speakerID: seg.speakerID, source: seg.source)
 
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 6) {
-                // 点击时间戳胶囊直接跳转播放
-                Button {
-                    if let audioPath = record.audioFilePath {
-                        playback.seek(to: seg.startTime, path: audioPath, autoPlay: true)
-                    }
-                } label: {
-                    HStack(spacing: 3) {
-                        if record.audioFilePath != nil {
-                            Image(systemName: isActivePlaying ? "speaker.wave.2.fill" : "play.fill")
-                                .font(.system(size: 8))
-                        }
-                        Text(seg.formattedTimestamp)
-                            .font(.caption.monospacedDigit())
-                    }
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(
-                        isActivePlaying
-                            ? Color.accentColor.opacity(0.2)
-                            : Color.secondary.opacity(0.12),
-                        in: Capsule()
-                    )
-                    .foregroundStyle(isActivePlaying ? Color.accentColor : .secondary)
-                }
-                .buttonStyle(.plain)
-                .disabled(record.audioFilePath == nil)
-                .help(record.audioFilePath != nil ? "点击跳至 \(seg.formattedTimestamp) 播放" : seg.formattedTimestamp)
-
-                // 点击说话人名字菜单：改派说话人或重命名
-                Menu {
-                    Section("改派本段说话人") {
-                        ForEach(candidateSpeakerIDs, id: \.self) { candidateID in
-                            Button {
-                                viewModel.updateSegmentSpeaker(segmentID: seg.id, newSpeakerID: candidateID)
-                            } label: {
-                                HStack {
-                                    Text(record.resolvedSpeakerName(for: candidateID))
-                                    if candidateID == seg.speakerID {
-                                        Image(systemName: "checkmark")
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Divider()
-                    Button("重命名「\(record.resolvedSpeakerName(for: seg.speakerID))」...") {
-                        editingSpeakerID = seg.speakerID
-                        speakerAliasDraft = record.resolvedSpeakerName(for: seg.speakerID)
-                    }
-                } label: {
-                    HStack(spacing: 3) {
-                        Text(record.resolvedSpeakerName(for: seg.speakerID))
-                            .font(.caption.bold())
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 8, weight: .semibold))
-                    }
-                    .foregroundStyle(seg.source == .microphone ? .blue : .purple)
-                }
-                .menuStyle(.borderlessButton)
-                .fixedSize()
-
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                AxisSpeakerAvatar(
+                    displayName: speakerName,
+                    speakerID: seg.speakerID,
+                    source: seg.source,
+                    size: 22
+                )
+                segmentSpeakerMenu(seg: seg, speakerName: speakerName, speakerColor: speakerColor)
+                segmentTimestampButton(seg: seg, isActivePlaying: isActivePlaying)
                 Spacer()
-
-                // 右侧悬浮快捷操作：标星 + 编辑
                 if seg.isStarred || isHovered || isEditing {
-                    HStack(spacing: 6) {
-                        Button {
-                            viewModel.toggleSegmentStar(segmentID: seg.id)
-                        } label: {
-                            Image(systemName: seg.isStarred ? "star.fill" : "star")
-                                .font(.caption)
-                                .foregroundStyle(seg.isStarred ? .orange : .secondary)
-                        }
-                        .buttonStyle(.plain)
-                        .help(seg.isStarred ? "取消标星" : "标记为重点段落")
-
-                        Button {
-                            if isEditing {
-                                editingSegmentID = nil
-                            } else {
-                                startEditingSegment(seg)
-                            }
-                        } label: {
-                            Image(systemName: "pencil")
-                                .font(.caption)
-                                .foregroundStyle(isEditing ? Color.accentColor : .secondary)
-                        }
-                        .buttonStyle(.plain)
-                        .help("原地校对编辑文字（也可双击正文）")
-                    }
+                    segmentQuickActions(seg: seg, isEditing: isEditing)
+                        .transition(.opacity)
                 }
             }
 
-            if isEditing {
-                VStack(alignment: .leading, spacing: 6) {
-                    TextField("校对本段逐字稿...", text: $editingSegmentText, axis: .vertical)
-                        .textFieldStyle(.roundedBorder)
-                        .font(.body)
-                        .lineLimit(2...8)
-                        .onSubmit {
-                            commitSegmentEdit(segmentID: seg.id)
-                        }
-
-                    HStack(spacing: 6) {
-                        Spacer()
-                        Button("取消") {
-                            editingSegmentID = nil
-                        }
-                        .controlSize(.mini)
-
-                        Button("保存") {
-                            commitSegmentEdit(segmentID: seg.id)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.mini)
-                    }
-                }
-            } else {
-                Text(highlightedSegmentText(seg.text, query: transcriptFilterText))
-                    .font(.body)
-                    .textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .contentShape(Rectangle())
-                    .onTapGesture(count: 2) {
-                        startEditingSegment(seg)
-                    }
-            }
+            segmentCardBody(seg: seg, isEditing: isEditing)
         }
-        .padding(10)
-        .background(
-            isActivePlaying
-                ? Color.accentColor.opacity(0.08)
-                : Color(nsColor: .controlBackgroundColor),
-            in: RoundedRectangle(cornerRadius: 8)
-        )
+        .padding(11)
+        .background(segmentCardBackground(isActivePlaying: isActivePlaying, isStarred: seg.isStarred))
+        .overlay(segmentCardBorder(isActivePlaying: isActivePlaying, isStarred: seg.isStarred, isHovered: isHovered))
         .overlay(alignment: .leading) {
             if isActivePlaying {
-                RoundedRectangle(cornerRadius: 2)
-                    .fill(Color.accentColor)
+                RoundedRectangle(cornerRadius: 2, style: .continuous)
+                    .fill(AxisTheme.brandGradient)
                     .frame(width: 3.5)
-                    .padding(.vertical, 4)
+                    .padding(.vertical, 6)
+                    .padding(.leading, 1.5)
             }
         }
+        .animation(.easeInOut(duration: 0.18), value: isActivePlaying)
+        .animation(.easeOut(duration: 0.14), value: isHovered)
+        .animation(.easeInOut(duration: 0.18), value: seg.isStarred)
         .onHover { hovering in
             if hovering {
                 hoveredSegmentID = seg.id
@@ -814,35 +808,230 @@ struct TranscriptPaneView: View {
             }
         }
         .contextMenu {
-            Button("复制本段") {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(seg.text, forType: .string)
-            }
+            segmentContextMenu(seg: seg)
+        }
+    }
 
-            Button("播放本段") {
-                if let audioPath = record.audioFilePath {
-                    playback.seek(to: seg.startTime, path: audioPath, autoPlay: true)
+    private func segmentSpeakerMenu(
+        seg: TranscriptSegment,
+        speakerName: String,
+        speakerColor: Color
+    ) -> some View {
+        Menu {
+            Section("改派本段说话人") {
+                ForEach(candidateSpeakerIDs, id: \.self) { candidateID in
+                    Button {
+                        viewModel.updateSegmentSpeaker(segmentID: seg.id, newSpeakerID: candidateID)
+                    } label: {
+                        HStack {
+                            Text(record.resolvedSpeakerName(for: candidateID))
+                            if candidateID == seg.speakerID {
+                                Image(systemName: "checkmark")
+                            }
+                        }
+                    }
                 }
             }
-            .disabled(record.audioFilePath == nil)
-
-            Button(seg.isStarred ? "取消标星" : "⭐ 标星本段") {
-                viewModel.toggleSegmentStar(segmentID: seg.id)
-            }
-
-            Button("编辑本段文字") {
-                startEditingSegment(seg)
-            }
-
-            Button("与下一段合并") {
-                viewModel.mergeSegmentWithNext(segmentID: seg.id)
-            }
-
             Divider()
-
-            Button("删除本段", role: .destructive) {
-                viewModel.deleteSegment(segmentID: seg.id)
+            Button("重命名「\(speakerName)」...") {
+                editingSpeakerID = seg.speakerID
+                speakerAliasDraft = speakerName
             }
+        } label: {
+            HStack(spacing: 3.5) {
+                Text(speakerName)
+                    .font(.caption.weight(.semibold))
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 8, weight: .semibold))
+                    .opacity(0.75)
+            }
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2.5)
+            .background(speakerColor.opacity(0.11), in: Capsule())
+            .foregroundStyle(speakerColor)
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+    }
+
+    private func segmentTimestampButton(seg: TranscriptSegment, isActivePlaying: Bool) -> some View {
+        Button {
+            if let audioPath = record.audioFilePath {
+                playback.seek(to: seg.startTime, path: audioPath, autoPlay: true)
+            }
+        } label: {
+            HStack(spacing: 4) {
+                if record.audioFilePath != nil {
+                    if isActivePlaying {
+                        Image(systemName: "speaker.wave.2.fill")
+                            .font(.system(size: 8.5, weight: .semibold))
+                            .symbolEffect(.variableColor.iterative, isActive: isActivePlaying)
+                    } else {
+                        Image(systemName: "play.fill")
+                            .font(.system(size: 8))
+                    }
+                }
+                Text(seg.formattedTimestamp)
+                    .font(.caption.monospacedDigit().weight(isActivePlaying ? .semibold : .regular))
+            }
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2.5)
+            .background(
+                Group {
+                    if isActivePlaying {
+                        Capsule().fill(AxisTheme.brandGradient)
+                    } else {
+                        Capsule().fill(Color.primary.opacity(0.055))
+                    }
+                }
+            )
+            .foregroundStyle(isActivePlaying ? Color.white : .secondary)
+            .shadow(
+                color: isActivePlaying ? Color.accentColor.opacity(0.28) : .clear,
+                radius: 4,
+                x: 0,
+                y: 1
+            )
+        }
+        .buttonStyle(.plain)
+        .disabled(record.audioFilePath == nil)
+        .help(record.audioFilePath != nil ? "点击跳至 \(seg.formattedTimestamp) 播放" : seg.formattedTimestamp)
+    }
+
+    private func segmentQuickActions(seg: TranscriptSegment, isEditing: Bool) -> some View {
+        HStack(spacing: 5) {
+            Button {
+                viewModel.toggleSegmentStar(segmentID: seg.id)
+            } label: {
+                Image(systemName: seg.isStarred ? "star.fill" : "star")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(seg.isStarred ? .orange : .secondary)
+                    .frame(width: 22, height: 22)
+                    .background(
+                        seg.isStarred ? Color.orange.opacity(0.14) : Color.primary.opacity(0.05),
+                        in: Circle()
+                    )
+            }
+            .buttonStyle(.plain)
+            .help(seg.isStarred ? "取消标星" : "标记为重点段落")
+
+            Button {
+                if isEditing {
+                    editingSegmentID = nil
+                } else {
+                    startEditingSegment(seg)
+                }
+            } label: {
+                Image(systemName: "pencil")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(isEditing ? Color.accentColor : .secondary)
+                    .frame(width: 22, height: 22)
+                    .background(
+                        isEditing ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.05),
+                        in: Circle()
+                    )
+            }
+            .buttonStyle(.plain)
+            .help("原地校对编辑文字（也可双击正文）")
+        }
+    }
+
+    @ViewBuilder
+    private func segmentCardBody(seg: TranscriptSegment, isEditing: Bool) -> some View {
+        if isEditing {
+            VStack(alignment: .leading, spacing: 6) {
+                TextField("校对本段逐字稿...", text: $editingSegmentText, axis: .vertical)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.body)
+                    .lineLimit(2...8)
+                    .onSubmit {
+                        commitSegmentEdit(segmentID: seg.id)
+                    }
+
+                HStack(spacing: 6) {
+                    Spacer()
+                    Button("取消") {
+                        editingSegmentID = nil
+                    }
+                    .controlSize(.mini)
+
+                    Button("保存") {
+                        commitSegmentEdit(segmentID: seg.id)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.mini)
+                }
+            }
+        } else {
+            Text(highlightedSegmentText(seg.text, query: transcriptFilterText))
+                .font(.body)
+                .lineSpacing(2.5)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+                .onTapGesture(count: 2) {
+                    startEditingSegment(seg)
+                }
+        }
+    }
+
+    private func segmentCardBackground(isActivePlaying: Bool, isStarred: Bool) -> some View {
+        let fillColor: Color = isActivePlaying
+            ? Color.accentColor.opacity(0.075)
+            : (isStarred ? Color.orange.opacity(0.035) : Color(nsColor: .controlBackgroundColor))
+        let shadowColor: Color = isStarred
+            ? Color.orange.opacity(0.10)
+            : (isActivePlaying ? Color.accentColor.opacity(0.08) : Color.black.opacity(0.03))
+        let shadowRadius: CGFloat = (isActivePlaying || isStarred) ? 6 : 3
+
+        return RoundedRectangle(cornerRadius: 10, style: .continuous)
+            .fill(fillColor)
+            .shadow(color: shadowColor, radius: shadowRadius, x: 0, y: 1.5)
+    }
+
+    private func segmentCardBorder(isActivePlaying: Bool, isStarred: Bool, isHovered: Bool) -> some View {
+        let borderColor: Color = isActivePlaying
+            ? Color.accentColor.opacity(0.38)
+            : (isStarred
+                ? Color.orange.opacity(0.42)
+                : (isHovered ? Color.primary.opacity(0.16) : Color.primary.opacity(0.07)))
+        let borderWidth: CGFloat = (isActivePlaying || isStarred) ? 1.15 : 0.85
+
+        return RoundedRectangle(cornerRadius: 10, style: .continuous)
+            .strokeBorder(borderColor, lineWidth: borderWidth)
+    }
+
+    @ViewBuilder
+    private func segmentContextMenu(seg: TranscriptSegment) -> some View {
+        Button("复制本段") {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(seg.text, forType: .string)
+        }
+
+        Button("播放本段") {
+            if let audioPath = record.audioFilePath {
+                playback.seek(to: seg.startTime, path: audioPath, autoPlay: true)
+            }
+        }
+        .disabled(record.audioFilePath == nil)
+
+        Button(seg.isStarred ? "取消标星" : "⭐ 标星本段") {
+            viewModel.toggleSegmentStar(segmentID: seg.id)
+        }
+
+        Button("编辑本段文字") {
+            startEditingSegment(seg)
+        }
+
+        Button("与下一段合并") {
+            viewModel.mergeSegmentWithNext(segmentID: seg.id)
+        }
+
+        Divider()
+
+        Button("删除本段", role: .destructive) {
+            viewModel.deleteSegment(segmentID: seg.id)
         }
     }
 
