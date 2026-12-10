@@ -115,6 +115,17 @@ public struct DecisionItem: Identifiable, Codable, Sendable, Equatable {
         self.summary = summary
         self.rationale = rationale
     }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, summary, rationale
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        summary = try c.decodeIfPresent(String.self, forKey: .summary) ?? ""
+        rationale = try c.decodeIfPresent(String.self, forKey: .rationale)
+    }
 }
 
 public struct ActionItem: Identifiable, Codable, Sendable, Equatable {
@@ -140,6 +151,20 @@ public struct ActionItem: Identifiable, Codable, Sendable, Equatable {
         self.isCompleted = isCompleted
         self.exportedToReminders = exportedToReminders
     }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, title, owner, dueDateText, isCompleted, exportedToReminders
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
+        owner = try c.decodeIfPresent(String.self, forKey: .owner) ?? "待认领"
+        dueDateText = try c.decodeIfPresent(String.self, forKey: .dueDateText)
+        isCompleted = try c.decodeIfPresent(Bool.self, forKey: .isCompleted) ?? false
+        exportedToReminders = try c.decodeIfPresent(Bool.self, forKey: .exportedToReminders) ?? false
+    }
 }
 
 public struct TopicSection: Identifiable, Codable, Sendable, Equatable {
@@ -158,6 +183,18 @@ public struct TopicSection: Identifiable, Codable, Sendable, Equatable {
         self.title = title
         self.keyPoints = keyPoints
         self.openQuestions = openQuestions
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, title, keyPoints, openQuestions
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
+        keyPoints = (try c.decodeIfPresent([String?].self, forKey: .keyPoints))?.compactMap { $0 } ?? []
+        openQuestions = (try c.decodeIfPresent([String?].self, forKey: .openQuestions))?.compactMap { $0 } ?? []
     }
 }
 
@@ -192,6 +229,53 @@ public struct MeetingMinutes: Codable, Sendable, Equatable {
         self.relatedMeetingTitles = relatedMeetingTitles
         self.generatedAt = generatedAt
         self.modelUsed = modelUsed
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case suggestedTitle, oneLineSummary, decisions, actionItems, topics
+        case tags, relatedMeetingTitles, generatedAt, modelUsed
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        suggestedTitle = try c.decodeIfPresent(String.self, forKey: .suggestedTitle)
+        oneLineSummary = try c.decodeIfPresent(String.self, forKey: .oneLineSummary) ?? ""
+        decisions = try c.decodeIfPresent([DecisionItem].self, forKey: .decisions) ?? []
+        actionItems = try c.decodeIfPresent([ActionItem].self, forKey: .actionItems) ?? []
+        topics = try c.decodeIfPresent([TopicSection].self, forKey: .topics) ?? []
+        tags = (try c.decodeIfPresent([String?].self, forKey: .tags))?.compactMap { $0 } ?? ["meeting"]
+        relatedMeetingTitles = (try c.decodeIfPresent([String?].self, forKey: .relatedMeetingTitles))?.compactMap { $0 } ?? []
+        generatedAt = try c.decodeIfPresent(Date.self, forKey: .generatedAt) ?? Date()
+        modelUsed = try c.decodeIfPresent(String.self, forKey: .modelUsed) ?? ""
+        self = self.normalizedLatestFormat()
+    }
+
+    /// 历史纪要自愈与最新格式标准化：还原错塞进 `oneLineSummary` 的未解析 JSON，并清洗所有占位废词
+    public func normalizedLatestFormat() -> MeetingMinutes {
+        var candidate = self
+        let trimmedSummary = oneLineSummary.trimmingCharacters(in: .whitespacesAndNewlines)
+        let strippedSummary = MeetingPromptBuilder.stripThinkingAndCodeFence(trimmedSummary)
+        let looksLikeEmbeddedJSON = (trimmedSummary.hasPrefix("{") || strippedSummary.hasPrefix("{"))
+            && (trimmedSummary.contains("\"oneLineSummary\"")
+                || trimmedSummary.contains("\"decisions\"")
+                || trimmedSummary.contains("\"actionItems\""))
+
+        if looksLikeEmbeddedJSON && decisions.isEmpty && actionItems.isEmpty && topics.isEmpty {
+            let reparsed = MeetingPromptBuilder.parseMinutesJSON(trimmedSummary, modelUsed: modelUsed)
+            candidate = MeetingMinutes(
+                suggestedTitle: reparsed.suggestedTitle ?? suggestedTitle,
+                oneLineSummary: reparsed.oneLineSummary,
+                decisions: reparsed.decisions,
+                actionItems: reparsed.actionItems,
+                topics: reparsed.topics,
+                tags: reparsed.tags,
+                relatedMeetingTitles: relatedMeetingTitles,
+                generatedAt: generatedAt,
+                modelUsed: modelUsed
+            )
+        }
+
+        return MeetingPromptBuilder.sanitizeMinutes(candidate)
     }
 }
 
@@ -320,7 +404,19 @@ public struct MeetingRecord: Identifiable, Codable, Sendable, Equatable {
         title = try c.decode(String.self, forKey: .title)
         createdAt = try c.decode(Date.self, forKey: .createdAt)
         duration = try c.decodeIfPresent(TimeInterval.self, forKey: .duration) ?? 0
-        audioFilePath = try c.decodeIfPresent(String.self, forKey: .audioFilePath)
+        let decodedAudioPath = try c.decodeIfPresent(String.self, forKey: .audioFilePath)
+        if let decodedAudioPath,
+           decodedAudioPath.contains("/Application Support/MeetingAgent/Audio/") {
+            let migratedAudioPath = decodedAudioPath.replacingOccurrences(
+                of: "/Application Support/MeetingAgent/Audio/",
+                with: "/Application Support/axis-meeting/Audio/"
+            )
+            audioFilePath = FileManager.default.fileExists(atPath: migratedAudioPath)
+                ? migratedAudioPath
+                : decodedAudioPath
+        } else {
+            audioFilePath = decodedAudioPath
+        }
         segments = try c.decodeIfPresent([TranscriptSegment].self, forKey: .segments) ?? []
         speakerAliases = try c.decodeIfPresent([String: String].self, forKey: .speakerAliases) ?? ["ME": "我"]
         userNotes = try c.decodeIfPresent(String.self, forKey: .userNotes) ?? ""

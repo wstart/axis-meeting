@@ -631,7 +631,7 @@ private actor MockLLMEngine: LLMEngine {
 
     // 4) 品牌与旧版 JSON 配置向后兼容解码验证
     #expect(MeetingAgentCoreVersion.appName == "axis-meeting")
-    #expect(MeetingAgentCoreVersion.current == "1.0.1")
+    #expect(MeetingAgentCoreVersion.current == "1.0.2")
 
     let legacySettingsJSON = """
     {"llmBackend":"anthropic_api","apiBaseURL":"http://127.0.0.1:1234","apiModelName":"axis_model"}
@@ -639,4 +639,63 @@ private actor MockLLMEngine: LLMEngine {
     let decodedLegacy = try JSONDecoder().decode(AppSettings.self, from: legacySettingsJSON)
     #expect(decodedLegacy.apiModelName == "axis_model")
     #expect(decodedLegacy.hasCompletedOnboarding == false)
+}
+
+// MARK: - 10. Legacy Minutes Self-Healing & Null-Safe Latest Format Regeneration Tests
+
+@Test func parseMinutesJSONHandlesNullItemsSanitizesPlaceholdersAndHealsLegacyEmbeddedJSON() throws {
+    // 1) 包含 null 决策项、尾随逗号与模板占位废词的模型输出，不应降级把 JSON 塞进 oneLineSummary
+    let messyOutput = """
+    ```json
+    {
+      "suggestedTitle": "Q4 发布流程敲定",
+      "oneLineSummary": "确认发布流程改为两阶段灰度。",
+      "tags": ["meeting", "关键词标签", "发布"],
+      "decisions": [
+        {"summary": null, "rationale": null},
+        {"summary": "已拍板的决策", "rationale": "未提供"},
+        {"summary": "启用两阶段灰度发布", "rationale": "降低线上回归风险"}
+      ],
+      "actionItems": [
+        {"title": null, "owner": null, "dueDateText": null},
+        {"title": "编写灰度回滚脚本", "owner": "负责人姓名", "dueDateText": "未提供",}
+      ],
+      "topics": [
+        {"title": "灰度方案", "keyPoints": ["先放量 10%", null], "openQuestions": ["待确认问题", "监控阈值多少？"]}
+      ]
+    }
+    ```
+    """
+    let parsed = MeetingPromptBuilder.parseMinutesJSON(messyOutput, modelUsed: "ClaudeAPI: axis_model")
+    #expect(parsed.suggestedTitle == "Q4 发布流程敲定")
+    #expect(parsed.oneLineSummary == "确认发布流程改为两阶段灰度。")
+    #expect(parsed.tags == ["meeting", "发布"])
+    #expect(parsed.decisions.count == 1)
+    #expect(parsed.decisions.first?.summary == "启用两阶段灰度发布")
+    #expect(parsed.actionItems.count == 1)
+    #expect(parsed.actionItems.first?.title == "编写灰度回滚脚本")
+    #expect(parsed.actionItems.first?.owner == "待认领")
+    #expect(parsed.actionItems.first?.dueDateText == nil)
+    #expect(parsed.topics.first?.openQuestions == ["监控阈值多少？"])
+
+    // 2) 旧版本库中已损坏的记录（整段 JSON 被塞在 oneLineSummary 中）解码时应自动自愈为最新结构化格式
+    let brokenLegacyMinutesJSON = """
+    {
+      "oneLineSummary": "{\\n  \\"oneLineSummary\\": \\"无法完成会议记录\\",\\n  \\"tags\\": [\\"meeting\\", \\"关键词标签\\"],\\n  \\"decisions\\": [{\\"summary\\": null, \\"rationale\\": null}],\\n  \\"actionItems\\": [{\\"title\\": \\"确认会议记录完成\\", \\"owner\\": \\"用户\\", \\"dueDateText\\": \\"2026-12-05\\"}],\\n  \\"topics\\": [{\\"title\\": \\"议题标题\\", \\"keyPoints\\": [\\"无法完成会议记录\\"], \\"openQuestions\\": [\\"待确认问题\\"]}]\\n}",
+      "decisions": [],
+      "actionItems": [],
+      "topics": [],
+      "tags": ["meeting"],
+      "modelUsed": "MLX: Qwen3-0.6B"
+    }
+    """.data(using: .utf8)!
+    let dec = JSONDecoder()
+    dec.dateDecodingStrategy = .iso8601
+    let healed = try dec.decode(MeetingMinutes.self, from: brokenLegacyMinutesJSON)
+    #expect(!healed.oneLineSummary.hasPrefix("{"))
+    #expect(healed.oneLineSummary == "无法完成会议记录")
+    #expect(healed.decisions.isEmpty)
+    #expect(healed.actionItems.count == 1)
+    #expect(healed.actionItems.first?.title == "确认会议记录完成")
+    #expect(healed.actionItems.first?.owner == "用户")
 }

@@ -49,10 +49,11 @@ public enum MeetingPromptBuilder {
         return """
         你是一名严谨的本地离线会议纪要 Agent。请基于给定的会议逐字稿，严格按 JSON 输出结构化会议纪要。
         要求：
-        1. 忠实于原始逐字稿，严禁编造未提及的数据、人名或截止日期；不确定的字段留空字符串或 null。
+        1. 忠实于原始逐字稿，严禁编造未提及的数据、人名或截止日期；不确定的可选字段（如 rationale、dueDateText）请设为 null。
         2. 保持简体中文输出，专有名词与代码/产品英文术语保留原样。
         3. \(styleHint)
-        4. 只输出合法的 JSON 对象，不要包含额外解释文字，字段结构如下：
+        4. 若某类条目（如 decisions、actionItems、openQuestions）在逐字稿中没有明确内容，直接输出空数组 []，严禁输出照抄字段说明的占位词（如“已拍板的决策”“负责人姓名”“未提供”“待确认问题”“关键词标签”）或 summary: null 的空对象。
+        5. 只输出合法的 JSON 对象，不要包含额外解释文字，字段结构如下：
         {
           "suggestedTitle": "精炼准确的会议主题标题（6到18个字，不要带日期前缀）",
           "oneLineSummary": "一句话核心结论",
@@ -127,10 +128,11 @@ public enum MeetingPromptBuilder {
 
     /// 剥离 Qwen3/DeepSeek 风格 `<think>...</think>` 块并提取 JSON 主体
     public static func stripThinkingAndCodeFence(_ raw: String) -> String {
-        var text = raw
-        if let range = text.range(of: #"<think>[\s\S]*?</think>"#, options: .regularExpression) {
-            text.removeSubrange(range)
-        }
+        var text = raw.replacingOccurrences(
+            of: #"<think>[\s\S]*?</think>"#,
+            with: "",
+            options: .regularExpression
+        )
         text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if text.hasPrefix("```") {
             let lines = text.components(separatedBy: .newlines)
@@ -145,83 +147,325 @@ public enum MeetingPromptBuilder {
         return text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    public static func parseMinutesJSON(_ raw: String, modelUsed: String) -> MeetingMinutes {
-        let cleaned = stripThinkingAndCodeFence(raw)
-        let candidateJSON: String
-        if let firstBrace = cleaned.firstIndex(of: "{"),
-           let lastBrace = cleaned.lastIndex(of: "}"),
-           firstBrace <= lastBrace {
-            candidateJSON = String(cleaned[firstBrace...lastBrace])
-        } else {
-            candidateJSON = cleaned
+    private static let commonInvalidPlaceholders: Set<String> = [
+        "null", "nil", "none", "n/a", "无", "暂无", "未提供", "未指定", "未知", "待定"
+    ]
+
+    static let titlePlaceholders: Set<String> = ["精炼准确的会议主题标题", "会议主题标题"]
+    static let summaryPlaceholders: Set<String> = ["一句话核心结论"]
+    static let decisionSummaryPlaceholders: Set<String> = ["已拍板的决策", "已拍板", "未拍板", "无决策"]
+    static let decisionRationalePlaceholders: Set<String> = ["决策依据", "决策依据，没有可为null"]
+    static let actionTitlePlaceholders: Set<String> = ["具体可执行待办", "未完成", "无"]
+    static let actionOwnerPlaceholders: Set<String> = [
+        "负责人姓名", "负责人姓名或Speaker标识", "未指定", "未提供", "null"
+    ]
+    static let actionDueDatePlaceholders: Set<String> = ["如 2026-12-05 或 本周五，没有可为null"]
+    static let topicTitlePlaceholders: Set<String> = ["议题标题"]
+    static let openQuestionPlaceholders: Set<String> = ["待确认问题"]
+    static let tagPlaceholders: Set<String> = ["关键词标签"]
+
+    /// 过滤空字符串、常见无效占位词及模板示例词
+    public static func sanitizeField(
+        _ value: String?,
+        invalidPlaceholders: Set<String> = []
+    ) -> String? {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        let lowered = trimmed.lowercased()
+        if commonInvalidPlaceholders.contains(lowered) {
+            return nil
+        }
+        if invalidPlaceholders.contains(where: { $0.lowercased() == lowered }) {
+            return nil
+        }
+        return trimmed
+    }
+
+    static func sanitizeMinutes(_ minutes: MeetingMinutes) -> MeetingMinutes {
+        let cleanTitle = sanitizeField(minutes.suggestedTitle, invalidPlaceholders: titlePlaceholders)
+        let cleanSummary = sanitizeField(minutes.oneLineSummary, invalidPlaceholders: summaryPlaceholders) ?? ""
+
+        let cleanDecisions: [DecisionItem] = minutes.decisions.compactMap { item in
+            guard let summary = sanitizeField(item.summary, invalidPlaceholders: decisionSummaryPlaceholders) else {
+                return nil
+            }
+            let rationale = sanitizeField(item.rationale, invalidPlaceholders: decisionRationalePlaceholders)
+            return DecisionItem(id: item.id, summary: summary, rationale: rationale)
         }
 
+        let cleanActions: [ActionItem] = minutes.actionItems.compactMap { item in
+            guard let title = sanitizeField(item.title, invalidPlaceholders: actionTitlePlaceholders) else {
+                return nil
+            }
+            let owner = sanitizeField(item.owner, invalidPlaceholders: actionOwnerPlaceholders) ?? "待认领"
+            let dueDateText = sanitizeField(item.dueDateText, invalidPlaceholders: actionDueDatePlaceholders)
+            return ActionItem(
+                id: item.id,
+                title: title,
+                owner: owner,
+                dueDateText: dueDateText,
+                isCompleted: item.isCompleted,
+                exportedToReminders: item.exportedToReminders
+            )
+        }
+
+        let cleanTopics: [TopicSection] = minutes.topics.compactMap { topic in
+            let cleanPoints = topic.keyPoints.compactMap { sanitizeField($0) }
+            let cleanQuestions = topic.openQuestions.compactMap {
+                sanitizeField($0, invalidPlaceholders: openQuestionPlaceholders)
+            }
+            let cleanTopicTitle = sanitizeField(topic.title, invalidPlaceholders: topicTitlePlaceholders)
+            if cleanTopicTitle == nil && cleanPoints.isEmpty && cleanQuestions.isEmpty {
+                return nil
+            }
+            return TopicSection(
+                id: topic.id,
+                title: cleanTopicTitle ?? "补充议题",
+                keyPoints: cleanPoints,
+                openQuestions: cleanQuestions
+            )
+        }
+
+        var seenTags = Set<String>()
+        var cleanTags: [String] = []
+        for rawTag in minutes.tags {
+            if let tag = sanitizeField(rawTag, invalidPlaceholders: tagPlaceholders),
+               seenTags.insert(tag).inserted {
+                cleanTags.append(tag)
+            }
+        }
+        if cleanTags.isEmpty {
+            cleanTags = ["meeting"]
+        }
+
+        return MeetingMinutes(
+            suggestedTitle: cleanTitle,
+            oneLineSummary: cleanSummary,
+            decisions: cleanDecisions,
+            actionItems: cleanActions,
+            topics: cleanTopics,
+            tags: cleanTags,
+            relatedMeetingTitles: minutes.relatedMeetingTitles,
+            generatedAt: minutes.generatedAt,
+            modelUsed: minutes.modelUsed
+        )
+    }
+
+    public static func parseMinutesJSON(_ raw: String, modelUsed: String) -> MeetingMinutes {
+        let cleaned = stripThinkingAndCodeFence(raw)
+
         struct RawDecision: Decodable {
-            let summary: String
+            let summary: String?
             let rationale: String?
         }
         struct RawAction: Decodable {
-            let title: String
+            let title: String?
             let owner: String?
             let dueDateText: String?
         }
         struct RawTopic: Decodable {
-            let title: String
-            let keyPoints: [String]?
-            let openQuestions: [String]?
+            let title: String?
+            let keyPoints: [String?]?
+            let openQuestions: [String?]?
         }
         struct RawMinutes: Decodable {
             let suggestedTitle: String?
             let oneLineSummary: String?
-            let tags: [String]?
-            let decisions: [RawDecision]?
-            let actionItems: [RawAction]?
-            let topics: [RawTopic]?
+            let tags: [String?]?
+            let decisions: [RawDecision?]?
+            let actionItems: [RawAction?]?
+            let topics: [RawTopic?]?
+
+            var hasAnyMinutesKey: Bool {
+                suggestedTitle != nil
+                    || oneLineSummary != nil
+                    || tags != nil
+                    || decisions != nil
+                    || actionItems != nil
+                    || topics != nil
+            }
         }
 
-        if let data = candidateJSON.data(using: .utf8),
-           let parsed = try? JSONDecoder().decode(RawMinutes.self, from: data) {
-            let normalizedTitle: String? = {
-                guard let rawTitle = parsed.suggestedTitle?.trimmingCharacters(in: .whitespacesAndNewlines),
-                      !rawTitle.isEmpty else {
-                    return nil
-                }
-                return rawTitle
-            }()
+        var jsonCandidates: [String] = []
+        if let firstBrace = cleaned.firstIndex(of: "{"),
+           let lastBrace = cleaned.lastIndex(of: "}"),
+           firstBrace <= lastBrace {
+            jsonCandidates.append(String(cleaned[firstBrace...lastBrace]))
+        }
+        if let fenceRegex = try? NSRegularExpression(pattern: #"```(?:json)?\s*([\s\S]*?)```"#),
+           let match = fenceRegex.firstMatch(in: cleaned, range: NSRange(cleaned.startIndex..., in: cleaned)),
+           let range = Range(match.range(at: 1), in: cleaned) {
+            let fenced = String(cleaned[range]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !fenced.isEmpty {
+                jsonCandidates.append(fenced)
+            }
+        }
 
+        for candidate in jsonCandidates {
+            let normalizedJSON = candidate.replacingOccurrences(
+                of: #",\s*([}\]])"#,
+                with: "$1",
+                options: .regularExpression
+            )
+            if let data = normalizedJSON.data(using: .utf8),
+               let parsed = try? JSONDecoder().decode(RawMinutes.self, from: data),
+               parsed.hasAnyMinutesKey {
+                let rawMinutes = MeetingMinutes(
+                    suggestedTitle: parsed.suggestedTitle,
+                    oneLineSummary: parsed.oneLineSummary ?? "",
+                    decisions: (parsed.decisions ?? []).compactMap { item in
+                        guard let item else { return nil }
+                        return DecisionItem(summary: item.summary ?? "", rationale: item.rationale)
+                    },
+                    actionItems: (parsed.actionItems ?? []).compactMap { item in
+                        guard let item else { return nil }
+                        return ActionItem(
+                            title: item.title ?? "",
+                            owner: item.owner ?? "",
+                            dueDateText: item.dueDateText
+                        )
+                    },
+                    topics: (parsed.topics ?? []).compactMap { topic in
+                        guard let topic else { return nil }
+                        return TopicSection(
+                            title: topic.title ?? "",
+                            keyPoints: (topic.keyPoints ?? []).compactMap { $0 },
+                            openQuestions: (topic.openQuestions ?? []).compactMap { $0 }
+                        )
+                    },
+                    tags: (parsed.tags ?? []).compactMap { $0 },
+                    generatedAt: Date(),
+                    modelUsed: modelUsed
+                )
+                return sanitizeMinutes(rawMinutes)
+            }
+        }
+
+        return parseMarkdownFallback(cleaned, modelUsed: modelUsed)
+    }
+
+    private static func stripAllCodeFenceLines(_ text: String) -> String {
+        text.components(separatedBy: .newlines)
+            .filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("```") }
+            .joined(separator: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func parseMarkdownFallback(_ text: String, modelUsed: String) -> MeetingMinutes {
+        let plain = stripAllCodeFenceLines(text)
+        guard !plain.isEmpty else {
             return MeetingMinutes(
-                suggestedTitle: normalizedTitle,
-                oneLineSummary: parsed.oneLineSummary ?? "",
-                decisions: (parsed.decisions ?? []).map {
-                    DecisionItem(summary: $0.summary, rationale: $0.rationale)
-                },
-                actionItems: (parsed.actionItems ?? []).map {
-                    ActionItem(
-                        title: $0.title,
-                        owner: ($0.owner?.isEmpty == false ? $0.owner! : "待认领"),
-                        dueDateText: $0.dueDateText
-                    )
-                },
-                topics: (parsed.topics ?? []).map {
-                    TopicSection(
-                        title: $0.title,
-                        keyPoints: $0.keyPoints ?? [],
-                        openQuestions: $0.openQuestions ?? []
-                    )
-                },
-                tags: (parsed.tags?.isEmpty == false) ? parsed.tags! : ["meeting"],
+                oneLineSummary: "（模型未返回有效内容）",
+                tags: ["meeting"],
                 generatedAt: Date(),
                 modelUsed: modelUsed
             )
         }
 
-        // 若小模型输出非标准 JSON，保留原始纯文本作为总结，绝不丢数据
-        return MeetingMinutes(
-            oneLineSummary: cleaned.isEmpty ? "（模型未返回有效内容）" : cleaned,
-            tags: ["meeting"],
-            generatedAt: Date(),
-            modelUsed: modelUsed
+        var sawHeading = false
+        var sawBullet = false
+        var summaryParagraphs: [String] = []
+        var currentHeading: String?
+        var orderedHeadings: [String] = []
+        var itemsByHeading: [String: [String]] = [:]
+        var orphanItems: [String] = []
+
+        for rawLine in plain.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            guard !line.isEmpty else { continue }
+
+            if let heading = extractMarkdownHeading(line) {
+                sawHeading = true
+                currentHeading = heading
+                if itemsByHeading[heading] == nil {
+                    orderedHeadings.append(heading)
+                    itemsByHeading[heading] = []
+                }
+                continue
+            }
+
+            if let bullet = extractMarkdownBullet(line) {
+                sawBullet = true
+                if let cleanBullet = sanitizeField(bullet) {
+                    if let heading = currentHeading {
+                        itemsByHeading[heading, default: []].append(cleanBullet)
+                    } else {
+                        orphanItems.append(cleanBullet)
+                    }
+                }
+                continue
+            }
+
+            if summaryParagraphs.isEmpty && orphanItems.isEmpty && itemsByHeading.values.allSatisfy({ $0.isEmpty }) {
+                summaryParagraphs.append(line)
+            } else if let heading = currentHeading {
+                itemsByHeading[heading, default: []].append(line)
+            } else {
+                summaryParagraphs.append(line)
+            }
+        }
+
+        guard sawHeading || sawBullet else {
+            return MeetingMinutes(
+                oneLineSummary: plain,
+                tags: ["meeting"],
+                generatedAt: Date(),
+                modelUsed: modelUsed
+            )
+        }
+
+        var topics: [TopicSection] = orderedHeadings.compactMap { heading in
+            let items = itemsByHeading[heading] ?? []
+            guard !items.isEmpty else { return nil }
+            return TopicSection(title: heading, keyPoints: items, openQuestions: [])
+        }
+        if !orphanItems.isEmpty {
+            topics.insert(TopicSection(title: "讨论要点", keyPoints: orphanItems, openQuestions: []), at: 0)
+        }
+
+        var summary = summaryParagraphs.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+        if summary.isEmpty, let firstTopic = topics.first, let firstPoint = firstTopic.keyPoints.first {
+            summary = firstPoint
+            if firstTopic.keyPoints.count == 1 && firstTopic.openQuestions.isEmpty {
+                topics.removeFirst()
+            } else {
+                topics[0].keyPoints.removeFirst()
+            }
+        }
+
+        return sanitizeMinutes(
+            MeetingMinutes(
+                oneLineSummary: summary.isEmpty ? plain : summary,
+                topics: topics,
+                tags: ["meeting"],
+                generatedAt: Date(),
+                modelUsed: modelUsed
+            )
         )
+    }
+
+    private static func extractMarkdownHeading(_ line: String) -> String? {
+        guard line.hasPrefix("#") else { return nil }
+        let stripped = line.drop(while: { $0 == "#" })
+        guard stripped.first?.isWhitespace == true else { return nil }
+        let title = stripped.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: #"\s+#+$"#, with: "", options: .regularExpression)
+        return title.isEmpty ? nil : title
+    }
+
+    private static func extractMarkdownBullet(_ line: String) -> String? {
+        let prefixes = ["- ", "* ", "• "]
+        for prefix in prefixes where line.hasPrefix(prefix) {
+            let item = String(line.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            return item.isEmpty ? nil : item
+        }
+        if let match = line.range(of: #"^\d+[.、]\s+"#, options: .regularExpression) {
+            let item = String(line[match.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            return item.isEmpty ? nil : item
+        }
+        return nil
     }
 
     public static func parseToolProposals(from reply: String) -> (cleanReply: String, proposals: [AgentToolProposal]) {

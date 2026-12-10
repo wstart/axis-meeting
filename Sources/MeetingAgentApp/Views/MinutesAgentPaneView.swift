@@ -59,6 +59,9 @@ struct MinutesAgentPaneView: View {
         .onChange(of: record.id) { _, _ in
             resetTransientStateForRecord()
         }
+        .onChange(of: record.minutes?.generatedAt) { _, _ in
+            resetTransientStateForRecord()
+        }
     }
 
     // MARK: - Top Tab & Action Bar

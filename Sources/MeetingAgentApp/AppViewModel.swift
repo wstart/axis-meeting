@@ -1157,22 +1157,46 @@ final class AppViewModel: ObservableObject {
                 try Task.checkCancellation()
 
                 var updated = self.meetings.first(where: { $0.id == targetID }) ?? currentSnapshot
-                updated.minutes = minutes
+                let latestFormatMinutes = minutes.normalizedLatestFormat()
+                updated.minutes = latestFormatMinutes
+                updated.customMarkdownOverride = nil
                 updated.toolProposals = proposals
-                if let suggested = minutes.suggestedTitle?.trimmingCharacters(in: .whitespacesAndNewlines),
+                if let suggested = latestFormatMinutes.suggestedTitle?.trimmingCharacters(in: .whitespacesAndNewlines),
                    !suggested.isEmpty,
-                   updated.hasDefaultPlaceholderTitle {
+                   (updated.hasDefaultPlaceholderTitle || updated.title == "未命名会议" || updated.title == "导入会议录音") {
                     updated.title = suggested
+                }
+                if let audioPath = updated.audioFilePath,
+                   audioPath.contains("/Application Support/MeetingAgent/Audio/") {
+                    let migratedPath = audioPath.replacingOccurrences(
+                        of: "/Application Support/MeetingAgent/Audio/",
+                        with: "/Application Support/axis-meeting/Audio/"
+                    )
+                    if FileManager.default.fileExists(atPath: migratedPath) {
+                        updated.audioFilePath = migratedPath
+                    }
                 }
 
                 self.upsertMeetingInMemory(updated)
                 try await self.store?.save(updated)
 
-                if self.settings.autoExportMarkdownAfterMinutes {
+                if let existingMD = updated.lastExportedMarkdownPath,
+                   FileManager.default.fileExists(atPath: existingMD) {
+                    do {
+                        _ = try self.markdownExporter.export(
+                            record: updated,
+                            toFileURL: URL(fileURLWithPath: existingMD),
+                            options: MarkdownExportOptions(settings: self.settings)
+                        )
+                    } catch {
+                        self.errorBanner = "同步更新 Markdown 失败：\(error.localizedDescription)"
+                    }
+                } else if self.settings.autoExportMarkdownAfterMinutes {
                     self.exportMarkdownToDefaultDirectory(for: updated)
-                } else {
-                    self.statusMessage = "纪要已生成（\(minutes.modelUsed)）"
                 }
+
+                self.showToast("已按最新格式生成并保存纪要")
+                self.statusMessage = "纪要已按最新格式保存（\(minutes.modelUsed)）"
             } catch is CancellationError {
                 self.statusMessage = "已取消当前任务"
             } catch {
