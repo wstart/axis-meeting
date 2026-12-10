@@ -2,7 +2,7 @@
   <img src="Assets/AppIcon.png" width="128" height="128" alt="axis-meeting Icon" />
 </p>
 
-<h1 align="center">axis-meeting v1.0.0</h1>
+<h1 align="center">axis-meeting v1.0.2</h1>
 
 <p align="center">
   MacBook 纯原生会议纪要 Agent（SwiftUI + Core Audio Process Tap + FluidAudio ANE + 本地/云端 OpenAI &amp; Claude Code API + MLX）
