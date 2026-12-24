@@ -633,7 +633,7 @@ private actor MockLLMEngine: LLMEngine {
 
     // 4) 品牌与旧版 JSON 配置向后兼容解码验证
     #expect(MeetingAgentCoreVersion.appName == "axis-meeting")
-    #expect(MeetingAgentCoreVersion.current == "1.0.3")
+    #expect(MeetingAgentCoreVersion.current == "1.0.4")
 
     let legacySettingsJSON = """
     {"llmBackend":"anthropic_api","apiBaseURL":"http://127.0.0.1:1234","apiModelName":"axis_model"}
@@ -878,4 +878,253 @@ private actor MockLLMEngine: LLMEngine {
     #expect(healedAliasJSON.actionItems[0].dueDateText == "明天")
     #expect(healedAliasJSON.topics.count == 1)
     #expect(healedAliasJSON.topics[0].keyPoints == ["兼容旧字段"])
+}
+
+// MARK: - 12. v1.0.4 Truncated JSON, Unescaped Inner Quotes & Fragmented Garbage Self-Healing Tests
+
+@Test func v104TruncatedJSONInActionItemsNeverProducesLineByLineGarbage() throws {
+    let truncatedRaw = """
+    ```json
+    {
+      "suggestedTitle": "供应链报表改版评审",
+      "oneLineSummary": "确定报表颜色标注修正与虚线分类规范。",
+      "tags": ["meeting", "报表改版"],
+      "decisions": [
+        {"summary": "红色标注风险与供应商自建，蓝色标注安全与内网", "rationale": "降低视觉误判"}
+      ],
+      "actionItems": [
+        {
+          "title": "报表改版：颜色标注修正（红色标风险/供应商自建，蓝色标安全/内网），加虚线区分  分类",
+          "owner": "报表制作方（我）",
+          "dueDateText": null
+        },
+        {
+          "title": "核对历史供应商台账
+    """
+
+    let parsed = MeetingPromptBuilder.parseMinutesJSON(truncatedRaw, modelUsed: "ClaudeAPI: axis_model")
+    #expect(!parsed.actionItems.contains { item in
+        item.title == "[" ||
+        item.title == "{" ||
+        item.title.contains("\"title\":") ||
+        item.title.contains("\"owner\":") ||
+        item.title.contains("\"dueDateText\":")
+    })
+
+    let firstAction = try #require(parsed.actionItems.first)
+    #expect(firstAction.title == "报表改版：颜色标注修正（红色标风险/供应商自建，蓝色标安全/内网），加虚线区分  分类")
+    #expect(firstAction.owner == "报表制作方（我）")
+    #expect(firstAction.dueDateText == nil)
+    #expect(parsed.decisions.count == 1)
+    #expect(parsed.oneLineSummary == "确定报表颜色标注修正与虚线分类规范。")
+}
+
+@Test func v104UnescapedInnerQuotesInsideChineseJSONStringsParseCleanly() throws {
+    let rawWithUnescapedInnerQuotes = """
+    {
+      "suggestedTitle": "供应链"红险蓝安"配色规范评审",
+      "oneLineSummary": "确定报表"供应商自建"与"内网"颜色分类标准。",
+      "tags": ["meeting", "报表改版"],
+      "decisions": [
+        {"summary": "统一采用"红险蓝安"配色规范", "rationale": "避免"自建"与"内网"混淆"}
+      ],
+      "actionItems": [
+        {"title": "报表改版：将"供应商自建"标红、"内网"标蓝", "owner": "报表制作方（我）", "dueDateText": "本周五"}
+      ],
+      "topics": [
+        {"title": "视觉规范", "keyPoints": ["区分"风险"与"安全"状态"], "openQuestions": []}
+      ]
+    }
+    """
+
+    let parsed = MeetingPromptBuilder.parseMinutesJSON(rawWithUnescapedInnerQuotes, modelUsed: "ClaudeAPI: axis_model")
+    #expect(!parsed.oneLineSummary.hasPrefix("{"))
+    #expect(parsed.oneLineSummary.contains("供应商自建"))
+    #expect(parsed.oneLineSummary.contains("内网"))
+    #expect(!parsed.actionItems.contains { item in
+        item.title == "[" ||
+        item.title == "{" ||
+        item.title.contains("\"title\":") ||
+        item.title.contains("\"owner\":") ||
+        item.title.contains("\"dueDateText\":")
+    })
+
+    let decision = try #require(parsed.decisions.first)
+    #expect(parsed.decisions.count == 1)
+    #expect(decision.summary.contains("红险蓝安"))
+    #expect(decision.summary.contains("配色规范"))
+
+    let action = try #require(parsed.actionItems.first)
+    #expect(parsed.actionItems.count == 1)
+    #expect(action.title.contains("报表改版"))
+    #expect(action.title.contains("供应商自建"))
+    #expect(action.title.contains("标红"))
+    #expect(action.title.contains("内网"))
+    #expect(action.title.contains("标蓝"))
+    #expect(action.owner == "报表制作方（我）")
+    #expect(action.dueDateText == "本周五")
+}
+
+@Test func v104HealsAlreadySavedFragmentedJSONGarbageInDatabase() throws {
+    let brokenMinutes = MeetingMinutes(
+        oneLineSummary: "确定报表颜色标注修正与虚线分类规范。",
+        decisions: [
+            DecisionItem(summary: "红色标注风险与供应商自建，蓝色标注安全与内网", rationale: "降低视觉误判")
+        ],
+        actionItems: [
+            ActionItem(title: "[", owner: "待认领"),
+            ActionItem(title: "{", owner: "待认领"),
+            ActionItem(title: "\"title\": \"报表改版：颜色标注修正（红色标风险/供应商自建，蓝色标安全/内网），加虚线区分  分类\",", owner: "待认领"),
+            ActionItem(title: "\"owner\": \"报表制作方（我）\",", owner: "待认领"),
+            ActionItem(title: "\"dueDateText\": null", owner: "待认领"),
+            ActionItem(title: "}", owner: "待认领"),
+            ActionItem(title: "]", owner: "待认领")
+        ],
+        modelUsed: "ClaudeAPI: axis_model"
+    )
+
+    let encoder = JSONEncoder()
+    encoder.dateEncodingStrategy = .iso8601
+    let encoded = try encoder.encode(brokenMinutes)
+
+    let decoder = JSONDecoder()
+    decoder.dateDecodingStrategy = .iso8601
+    let healed = try decoder.decode(MeetingMinutes.self, from: encoded)
+
+    #expect(healed.actionItems.count == 1)
+    let item = try #require(healed.actionItems.first)
+    #expect(item.title == "报表改版：颜色标注修正（红色标风险/供应商自建，蓝色标安全/内网），加虚线区分  分类")
+    #expect(item.owner == "报表制作方（我）")
+    #expect(item.dueDateText == nil)
+}
+
+@Test func v104OneHourMeetingSplitsIntoRecordingPartsAndRunsSegmentedMapReduce() async throws {
+    // 1. 构造 1 小时（3600s）、120 段发言、总字数约 14,000 字的模拟会议
+    let totalSegments = 120
+    let segments: [TranscriptSegment] = (0..<totalSegments).map { idx in
+        let start = TimeInterval(idx * 30)
+        let end = start + 25
+        let speaker = (idx % 2 == 0) ? "ME" : "Speaker 1"
+        let source: AudioTrackSource = (idx % 2 == 0) ? .microphone : .systemAudio
+        let lateAnchor = (idx == 115) ? "特别议题：量子加密归档方案最终确认于第四季度上线。" : ""
+        let body = "第\(idx + 1)段会议发言：围绕长音频滑窗转写、说话人分离稳定性、分段摘要提炼与跨段检索展开充分讨论，明确各业务模块在多轮压测下的内存边界、异常降级路径及端侧推理吞吐指标，确认关键里程碑与验收标准按期推进并落地。\(lateAnchor)"
+        return TranscriptSegment(
+            startTime: start,
+            endTime: end,
+            speakerID: speaker,
+            text: body,
+            source: source
+        )
+    }
+
+    let totalChars = segments.reduce(0) { $0 + $1.text.count }
+    #expect(totalChars >= 8_500)
+
+    var record = MeetingRecord(
+        title: "1小时全链路架构评审会",
+        duration: 3_600,
+        segments: segments
+    )
+
+    let parts = record.effectiveRecordingParts
+    #expect(parts.count >= 4)
+
+    var assignedIDs: [UUID] = []
+    for part in parts {
+        let partSegments = record.segments(in: part)
+        #expect(!partSegments.isEmpty)
+        assignedIDs.append(contentsOf: partSegments.map(\.id))
+    }
+    #expect(assignedIDs.count == totalSegments)
+    #expect(Set(assignedIDs).count == totalSegments)
+
+    // 验证 preservingExisting 可无损继承旧分段元数据
+    var seededPart = parts[0]
+    seededPart.audioFilePath = "/tmp/mock-part-1.wav"
+    seededPart.segmentSummary = "已有分段摘要"
+    let rebuiltParts = MeetingRecord.buildRecordingParts(
+        from: segments,
+        totalDuration: 3_600,
+        preservingExisting: [seededPart]
+    )
+    #expect(rebuiltParts.count == parts.count)
+    #expect(rebuiltParts[0].id == seededPart.id)
+    #expect(rebuiltParts[0].audioFilePath == "/tmp/mock-part-1.wav")
+    #expect(rebuiltParts[0].segmentSummary == "已有分段摘要")
+
+    // 2. 验证即使本地 API 上下文窗口为 96,000，依然按录音分段自动触发 Map-Reduce
+    let dbURL = FileManager.default.temporaryDirectory
+        .appendingPathComponent("one-hour-mr-\(UUID().uuidString).sqlite")
+    defer { try? FileManager.default.removeItem(at: dbURL) }
+    let store = try MeetingStore(databaseURL: dbURL)
+    let orchestrator = MeetingAgentOrchestrator(store: store)
+
+    let largeWindowMockLLM = MockLLMEngine(contextWindowChars: 96_000) { req in
+        if req.systemPrompt.contains("会议信息压缩助手") {
+            return "- 分段核心纪要：已完成该时段关键议题确认与任务拆分。"
+        }
+        return """
+        {
+          "suggestedTitle": "1小时全链路架构评审会",
+          "oneLineSummary": "完成 1 小时会议全量分段提炼并确认量子加密归档方案。",
+          "tags": ["meeting", "架构评审"],
+          "decisions": [{"summary": "采用10分钟滑窗与分段Map-Reduce", "rationale": "降低峰值内存并避免输出截断"}],
+          "actionItems": [{"title": "完成1小时回归压测", "owner": "ME", "dueDateText": "本周五"}],
+          "topics": [{"title": "长会议处理链路", "keyPoints": ["10分钟分窗转写", "分段纪要汇总"], "openQuestions": []}]
+        }
+        """
+    }
+
+    let (minutes, proposals, updatedParts) = try await orchestrator.generateMinutesWithParts(
+        for: record,
+        template: .standard,
+        engine: largeWindowMockLLM
+    )
+
+    let callCount = await largeWindowMockLLM.callCount()
+    #expect(callCount == parts.count + 1)
+    #expect(updatedParts.count == parts.count)
+    #expect(updatedParts.allSatisfy { !($0.segmentSummary ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
+    #expect(minutes.oneLineSummary.contains("量子加密归档"))
+    #expect(minutes.decisions.count == 1)
+    #expect(proposals.count == 1)
+
+    // 3. 验证跨 1 小时问答在较小上下文预算下能命中后段关键词而非只截断开头
+    record.recordingParts = updatedParts
+    record.minutes = minutes
+    let smallQAMockLLM = MockLLMEngine(contextWindowChars: 2_800) { req in
+        #expect(req.userPrompt.contains("量子加密归档"))
+        return "在会议后半段明确确认了量子加密归档方案于第四季度上线。"
+    }
+    let qaResult = try await orchestrator.askAgent(
+        question: "量子加密归档方案什么时候上线？",
+        record: record,
+        engine: smallQAMockLLM
+    )
+    #expect(qaResult.reply.contains("量子加密归档"))
+
+    // 4. 3 秒合成音频验证 inspectDuration / load16kMonoWindow / export16kMonoSlice（零麦克风）
+    let sampleRate = 16_000
+    let threeSecSamples = (0..<(sampleRate * 3)).map { i in
+        0.22 * sin(2 * Float.pi * 440 * Float(i) / Float(sampleRate))
+    }
+    let sourceWAV = FileManager.default.temporaryDirectory
+        .appendingPathComponent("three-sec-src-\(UUID().uuidString).wav")
+    let sliceWAV = FileManager.default.temporaryDirectory
+        .appendingPathComponent("three-sec-slice-\(UUID().uuidString).wav")
+    defer {
+        try? FileManager.default.removeItem(at: sourceWAV)
+        try? FileManager.default.removeItem(at: sliceWAV)
+    }
+
+    try AudioFileLoader.write16kMonoWAV(samples: threeSecSamples, to: sourceWAV)
+    let inspectedDuration = try AudioFileLoader.inspectDuration(of: sourceWAV)
+    #expect(abs(inspectedDuration - 3.0) < 0.02)
+
+    let windowAudio = try AudioFileLoader.load16kMonoWindow(from: sourceWAV, startTime: 1.0, maxDuration: 1.5)
+    #expect(abs(windowAudio.duration - 1.5) < 0.05)
+
+    try AudioFileLoader.export16kMonoSlice(from: sourceWAV, startTime: 0.5, endTime: 2.0, to: sliceWAV)
+    let sliceDuration = try AudioFileLoader.inspectDuration(of: sliceWAV)
+    #expect(abs(sliceDuration - 1.5) < 0.05)
 }

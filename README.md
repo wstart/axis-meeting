@@ -2,7 +2,7 @@
   <img src="Assets/AppIcon.png" width="128" height="128" alt="axis-meeting Icon" />
 </p>
 
-<h1 align="center">axis-meeting v1.0.3</h1>
+<h1 align="center">axis-meeting v1.0.4</h1>
 
 <p align="center">
   MacBook 纯原生会议纪要 Agent（SwiftUI + Core Audio Process Tap + FluidAudio ANE + 本地/云端 OpenAI &amp; Claude Code API + MLX）
@@ -28,7 +28,7 @@ curl -fsSL https://raw.githubusercontent.com/wstart/axis-meeting/main/scripts/in
 
 ### 方式二：DMG 拖拽安装
 
-1. 前往 Releases 下载 `axis-meeting-v1.0.3-macOS-arm64.dmg`。
+1. 前往 Releases 下载 `axis-meeting-v1.0.4-macOS-arm64.dmg`。
 2. 双击打开 DMG，将 `axis-meeting.app` 拖入 `Applications` 文件夹。
 3. 首次打开若系统提示无法验证开发者，在终端执行一次：
    ```bash
@@ -39,8 +39,9 @@ curl -fsSL https://raw.githubusercontent.com/wstart/axis-meeting/main/scripts/in
 
 ---
 
-## v1.0.3 更新亮点
+## v1.0.4 更新亮点
 
+- **残缺 JSON 容错抢救与碎片乱码自愈**：支持超长会议截断 JSON 自动闭合修复、字符串内未转义双引号容错抢救、彻底杜绝残缺 JSON 跌落 Markdown 产生逐行乱码，并支持已存碎片乱码记录打开即自愈。
 - **全兼容多格式结构化纪要解析**：统一兼容外层包装、别名字段、字符串数组、未闭合 `<think>` 思考隔离、字符串内裸换行 JSON，以及中文 Markdown / 多句纯文本自动归类拆解，并对历史异常记录提供自愈还原。
 - **流式可视化提炼看板**：生成纪要期间实时呈现思考状态、拟定标题、摘要及决策/待办/议题条目计数，不再直接暴露原始 JSON 文本。
 - **4 宫格交互筛选与全量原地交互**：支持议题、决策、待办与待确认问题 4 宫格快速筛选，并支持全部条目的原地编辑、状态切换与增删操作。

@@ -78,6 +78,41 @@ public struct TranscriptSegment: Identifiable, Codable, Sendable, Equatable {
     }
 }
 
+public struct RecordingSegmentPart: Identifiable, Codable, Sendable, Equatable {
+    public let id: UUID
+    public var index: Int
+    public var title: String
+    public var startTime: TimeInterval
+    public var endTime: TimeInterval
+    public var audioFilePath: String?
+    public var characterCount: Int
+    public var segmentSummary: String?
+
+    public init(
+        id: UUID = UUID(),
+        index: Int,
+        title: String,
+        startTime: TimeInterval,
+        endTime: TimeInterval,
+        audioFilePath: String? = nil,
+        characterCount: Int = 0,
+        segmentSummary: String? = nil
+    ) {
+        self.id = id
+        self.index = index
+        self.title = title
+        self.startTime = startTime
+        self.endTime = endTime
+        self.audioFilePath = audioFilePath
+        self.characterCount = characterCount
+        self.segmentSummary = segmentSummary
+    }
+
+    public var formattedTimeRange: String {
+        "\(TranscriptSegment.formatTime(startTime))–\(TranscriptSegment.formatTime(endTime))"
+    }
+}
+
 // MARK: - Bookmarks (会中关键时刻打点)
 
 public struct MeetingBookmark: Identifiable, Codable, Sendable, Equatable {
@@ -293,6 +328,7 @@ public struct MeetingMinutes: Codable, Sendable, Equatable {
             )
         }
 
+        candidate = MeetingPromptBuilder.healFragmentedJSONMinutesIfNeeded(candidate)
         return MeetingPromptBuilder.sanitizeMinutes(candidate)
     }
 }
@@ -377,6 +413,10 @@ public struct MeetingRecord: Identifiable, Codable, Sendable, Equatable {
     public var toolProposals: [AgentToolProposal]
     public var lastExportedMarkdownPath: String?
     public var customMarkdownOverride: String?
+    public var recordingParts: [RecordingSegmentPart]
+
+    public static let defaultMaxPartDuration: TimeInterval = 900
+    public static let defaultMaxPartCharacters: Int = 3_800
 
     public init(
         id: UUID = UUID(),
@@ -392,7 +432,8 @@ public struct MeetingRecord: Identifiable, Codable, Sendable, Equatable {
         chatHistory: [AgentChatMessage] = [],
         toolProposals: [AgentToolProposal] = [],
         lastExportedMarkdownPath: String? = nil,
-        customMarkdownOverride: String? = nil
+        customMarkdownOverride: String? = nil,
+        recordingParts: [RecordingSegmentPart] = []
     ) {
         self.id = id
         self.title = title
@@ -408,12 +449,13 @@ public struct MeetingRecord: Identifiable, Codable, Sendable, Equatable {
         self.toolProposals = toolProposals
         self.lastExportedMarkdownPath = lastExportedMarkdownPath
         self.customMarkdownOverride = customMarkdownOverride
+        self.recordingParts = recordingParts
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, title, createdAt, duration, audioFilePath, segments, speakerAliases
         case userNotes, bookmarks, minutes, chatHistory, toolProposals
-        case lastExportedMarkdownPath, customMarkdownOverride
+        case lastExportedMarkdownPath, customMarkdownOverride, recordingParts
     }
 
     public init(from decoder: Decoder) throws {
@@ -444,6 +486,7 @@ public struct MeetingRecord: Identifiable, Codable, Sendable, Equatable {
         toolProposals = try c.decodeIfPresent([AgentToolProposal].self, forKey: .toolProposals) ?? []
         lastExportedMarkdownPath = try c.decodeIfPresent(String.self, forKey: .lastExportedMarkdownPath)
         customMarkdownOverride = try c.decodeIfPresent(String.self, forKey: .customMarkdownOverride)
+        recordingParts = try c.decodeIfPresent([RecordingSegmentPart].self, forKey: .recordingParts) ?? []
     }
 
     public func resolvedSpeakerName(for speakerID: String) -> String {
@@ -482,6 +525,113 @@ public struct MeetingRecord: Identifiable, Codable, Sendable, Equatable {
     /// 判断标题是否仍为系统默认生成的「会议记录 MM-dd HH:mm」占位名
     public var hasDefaultPlaceholderTitle: Bool {
         title.hasPrefix("会议记录 ")
+    }
+
+    public static func buildRecordingParts(
+        from segments: [TranscriptSegment],
+        totalDuration: TimeInterval = 0,
+        maxPartDuration: TimeInterval = defaultMaxPartDuration,
+        maxPartCharacters: Int = defaultMaxPartCharacters,
+        preservingExisting existingParts: [RecordingSegmentPart] = []
+    ) -> [RecordingSegmentPart] {
+        let sorted = segments.sorted { $0.startTime < $1.startTime }
+        guard !sorted.isEmpty else { return [] }
+
+        var finalizedBuckets: [(segments: [TranscriptSegment], charCount: Int)] = []
+        var bucket: [TranscriptSegment] = []
+        var bucketStart: TimeInterval = 0
+        var bucketChars = 0
+
+        for seg in sorted {
+            if !bucket.isEmpty && (
+                (seg.endTime - bucketStart) > maxPartDuration ||
+                (bucketChars + seg.text.count) > maxPartCharacters
+            ) {
+                finalizedBuckets.append((bucket, bucketChars))
+                bucket = [seg]
+                bucketStart = seg.startTime
+                bucketChars = seg.text.count
+            } else {
+                if bucket.isEmpty {
+                    bucketStart = seg.startTime
+                }
+                bucket.append(seg)
+                bucketChars += seg.text.count
+            }
+        }
+        if !bucket.isEmpty {
+            finalizedBuckets.append((bucket, bucketChars))
+        }
+
+        return finalizedBuckets.enumerated().map { offset, entry in
+            let idx = offset + 1
+            let firstSeg = entry.segments[0]
+            let lastSeg = entry.segments[entry.segments.count - 1]
+            let startTime = firstSeg.startTime
+            var endTime = entry.segments.reduce(startTime) { max($0, $1.endTime) }
+            if offset == finalizedBuckets.count - 1 {
+                let tailDuration = totalDuration > lastSeg.startTime ? totalDuration : lastSeg.endTime
+                endTime = max(endTime, tailDuration)
+            }
+
+            let matched = existingParts.first { existing in
+                existing.index == idx && abs(existing.startTime - startTime) < 5.0
+            }
+            let inheritedAudioPath: String?
+            if let path = matched?.audioFilePath, !path.isEmpty {
+                inheritedAudioPath = path
+            } else {
+                inheritedAudioPath = nil
+            }
+
+            return RecordingSegmentPart(
+                id: matched?.id ?? UUID(),
+                index: idx,
+                title: "录音分段 \(idx)",
+                startTime: startTime,
+                endTime: endTime,
+                audioFilePath: inheritedAudioPath,
+                characterCount: entry.charCount,
+                segmentSummary: matched?.segmentSummary
+            )
+        }
+    }
+
+    public var effectiveRecordingParts: [RecordingSegmentPart] {
+        if !recordingParts.isEmpty {
+            return recordingParts
+        }
+        return Self.buildRecordingParts(from: segments, totalDuration: duration)
+    }
+
+    public func segments(in part: RecordingSegmentPart) -> [TranscriptSegment] {
+        let sortedSegments = segments.sorted { $0.startTime < $1.startTime }
+        let parts = effectiveRecordingParts.sorted { $0.index < $1.index }
+        guard !parts.isEmpty else { return [] }
+
+        if let partPos = parts.firstIndex(where: { $0.id == part.id || $0.index == part.index }) {
+            let lowerBound = partPos == 0 ? (part.startTime - 0.01) : (part.startTime - 0.001)
+            if partPos == parts.count - 1 {
+                return sortedSegments.filter { $0.startTime >= lowerBound }
+            }
+            let nextPart = parts[partPos + 1]
+            return sortedSegments.filter {
+                $0.startTime >= lowerBound && $0.startTime < nextPart.startTime - 0.001
+            }
+        }
+
+        return sortedSegments.filter {
+            $0.startTime >= part.startTime - 0.01 && $0.startTime <= part.endTime + 0.01
+        }
+    }
+
+    public func plainTranscriptText(for part: RecordingSegmentPart) -> String {
+        segments(in: part)
+            .map { seg in
+                let star = seg.isStarred ? "⭐ " : ""
+                return "[\(seg.formattedTimestamp)] \(star)\(resolvedSpeakerName(for: seg.speakerID)): \(seg.text)"
+            }
+            .joined(separator: "\n")
     }
 }
 

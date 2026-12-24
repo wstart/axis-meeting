@@ -51,6 +51,7 @@ final class AppViewModel: ObservableObject {
     @Published var systemSilenceWarning: Bool = false
     @Published var liveSegments: [TranscriptSegment] = []
     @Published var liveRecordingNoteDraft: String = ""
+    @Published var liveRecordingPartCount: Int = 1
 
     // Window, Onboarding & Permissions State
     @Published var showOnboardingSheet: Bool = false
@@ -582,6 +583,7 @@ final class AppViewModel: ObservableObject {
         activeRecordingBookmarks = []
         liveSegments = []
         liveRecordingNoteDraft = ""
+        liveRecordingPartCount = 1
         isRecordingPaused = false
         liveMicASRInFlight = 0
         liveSysASRInFlight = 0
@@ -610,6 +612,7 @@ final class AppViewModel: ObservableObject {
             isRecording = true
             isRecordingPaused = false
             recordingElapsed = 0
+            liveRecordingPartCount = 1
             systemSilenceWarning = false
             statusMessage = captureSystemAudio ? "正在双轨录音（麦克风 + 系统音频）..." : "正在录音（仅麦克风）..."
         } catch {
@@ -617,6 +620,7 @@ final class AppViewModel: ObservableObject {
             finishingRecordingMeetingID = nil
             activeRecordingBookmarks = []
             liveSegments = []
+            liveRecordingPartCount = 1
             liveMicASRInFlight = 0
             liveSysASRInFlight = 0
             errorBanner = error.localizedDescription
@@ -692,6 +696,7 @@ final class AppViewModel: ObservableObject {
                 var replacement = segment
                 replacement.isStarred = wasStarred || segment.isStarred
                 liveSegments[dupIdx] = replacement
+                checkLiveRecordingPartCheckpoint()
             }
             return
         }
@@ -716,6 +721,39 @@ final class AppViewModel: ObservableObject {
                 }
                 return $0.startTime < $1.startTime
             }
+        }
+
+        checkLiveRecordingPartCheckpoint()
+    }
+
+    private func checkLiveRecordingPartCheckpoint() {
+        let parts = MeetingRecord.buildRecordingParts(from: liveSegments, totalDuration: recordingElapsed)
+        guard parts.count > liveRecordingPartCount else { return }
+
+        liveRecordingPartCount = parts.count
+        showToast("已自动切分至第 \(parts.count) 个录音分段并自动保存进度")
+
+        guard let meetingID = activeRecordingMeetingID, let db = store else { return }
+        let df = DateFormatter()
+        df.dateFormat = "MM-dd HH:mm"
+        let mixedURL = AppSettings.appSupportDirectory()
+            .appendingPathComponent("Audio", isDirectory: true)
+            .appendingPathComponent("\(meetingID.uuidString)_mixed.wav")
+        let audioPath = FileManager.default.fileExists(atPath: mixedURL.path) ? mixedURL.path : nil
+
+        var draftRecord = MeetingRecord(
+            id: meetingID,
+            title: "会议记录 \(df.string(from: Date()))",
+            createdAt: Date(),
+            duration: recordingElapsed,
+            audioFilePath: audioPath,
+            segments: liveSegments,
+            userNotes: liveRecordingNoteDraft.trimmingCharacters(in: .whitespacesAndNewlines),
+            bookmarks: activeRecordingBookmarks.sorted { $0.timestamp < $1.timestamp }
+        )
+        draftRecord.recordingParts = parts
+        Task {
+            try? await db.save(draftRecord)
         }
     }
 
@@ -747,6 +785,7 @@ final class AppViewModel: ObservableObject {
             activeRecordingBookmarks = []
             liveSegments = []
             liveRecordingNoteDraft = ""
+            liveRecordingPartCount = 1
 
             let initialLiveSegments = Self.preserveStars(
                 from: rawLiveSegments,
@@ -765,6 +804,7 @@ final class AppViewModel: ObservableObject {
                 userNotes: savedNotes,
                 bookmarks: savedBookmarks
             )
+            materializeRecordingParts(for: &record)
             upsertMeetingInMemory(record)
             selectedMeetingID = record.id
             playback.loadIfNeeded(path: record.audioFilePath)
@@ -857,6 +897,7 @@ final class AppViewModel: ObservableObject {
                         } else {
                             record.segments = refinedSegments
                         }
+                        self.materializeRecordingParts(for: &record)
                         self.upsertMeetingInMemory(record)
                         try await self.store?.save(record)
                     }
@@ -886,6 +927,7 @@ final class AppViewModel: ObservableObject {
             isRecordingPaused = false
             activeRecordingMeetingID = nil
             liveSegments = []
+            liveRecordingPartCount = 1
             errorBanner = error.localizedDescription
             statusMessage = "处理失败"
         }
@@ -934,6 +976,7 @@ final class AppViewModel: ObservableObject {
 
                 var updated = self.meetings.first(where: { $0.id == targetID }) ?? initialRecord
                 updated.segments = segs
+                self.materializeRecordingParts(for: &updated)
                 self.upsertMeetingInMemory(updated)
                 self.inspectorTab = .minutes
                 try await self.store?.save(updated)
@@ -1048,6 +1091,7 @@ final class AppViewModel: ObservableObject {
                 } else {
                     record.segments = segs
                 }
+                self.materializeRecordingParts(for: &record)
                 self.upsertMeetingInMemory(record)
                 try await self.store?.save(record)
                 await self.fluidAudioEngine.unload()
@@ -1142,9 +1186,21 @@ final class AppViewModel: ObservableObject {
             }
 
             do {
-                let currentSnapshot = self.meetings.first(where: { $0.id == targetID }) ?? initialRecord
+                var currentSnapshot = self.meetings.first(where: { $0.id == targetID }) ?? initialRecord
+                if let audioPath = currentSnapshot.audioFilePath,
+                   audioPath.contains("/Application Support/MeetingAgent/Audio/") {
+                    let migratedPath = audioPath.replacingOccurrences(
+                        of: "/Application Support/MeetingAgent/Audio/",
+                        with: "/Application Support/axis-meeting/Audio/"
+                    )
+                    if FileManager.default.fileExists(atPath: migratedPath) {
+                        currentSnapshot.audioFilePath = migratedPath
+                    }
+                }
+                self.materializeRecordingParts(for: &currentSnapshot)
+
                 let engine = self.activeLLMEngine()
-                let (minutes, proposals) = try await orchestrator.generateMinutes(
+                let (minutes, proposals, updatedParts) = try await orchestrator.generateMinutesWithParts(
                     for: currentSnapshot,
                     template: self.settings.markdownTemplate,
                     engine: engine
@@ -1177,6 +1233,23 @@ final class AppViewModel: ObservableObject {
                     )
                     if FileManager.default.fileExists(atPath: migratedPath) {
                         updated.audioFilePath = migratedPath
+                    }
+                }
+                self.materializeRecordingParts(for: &updated)
+                if !updatedParts.isEmpty {
+                    let existingAudioPathsByIndex = Dictionary(
+                        updated.recordingParts.compactMap { part in
+                            part.audioFilePath.map { (part.index, $0) }
+                        },
+                        uniquingKeysWith: { first, _ in first }
+                    )
+                    updated.recordingParts = updatedParts.map { part in
+                        var mergedPart = part
+                        if mergedPart.audioFilePath == nil,
+                           let existingPath = existingAudioPathsByIndex[part.index] {
+                            mergedPart.audioFilePath = existingPath
+                        }
+                        return mergedPart
                     }
                 }
 
@@ -1212,6 +1285,123 @@ final class AppViewModel: ObservableObject {
                 self.statusMessage = "生成纪要失败"
             }
         }
+    }
+
+    // MARK: - Multi-Segment Recording Parts & Splitting
+
+    func splitSelectedMeetingIntoPartRecords() {
+        guard var sourceRecord = selectedMeeting else { return }
+        materializeRecordingParts(for: &sourceRecord)
+
+        let parts = sourceRecord.effectiveRecordingParts
+        guard parts.count >= 2 else {
+            showToast("当前会议时长与字数较短，无需拆分")
+            return
+        }
+
+        var recordsToSave: [MeetingRecord] = [sourceRecord]
+        upsertMeetingInMemory(sourceRecord)
+
+        for part in parts {
+            let rawPartSegs = sourceRecord.segments(in: part)
+            let shiftedSegs: [TranscriptSegment] = rawPartSegs.map { seg in
+                let shiftedStart = max(0, seg.startTime - part.startTime)
+                let shiftedEnd = max(shiftedStart, seg.endTime - part.startTime)
+                return TranscriptSegment(
+                    startTime: shiftedStart,
+                    endTime: shiftedEnd,
+                    speakerID: seg.speakerID,
+                    text: seg.text,
+                    source: seg.source,
+                    confidence: seg.confidence,
+                    isStarred: seg.isStarred
+                )
+            }
+
+            let isFirstPart = part.index == parts.first?.index
+            let isLastPart = part.index == parts.last?.index
+            let shiftedBookmarks: [MeetingBookmark] = sourceRecord.bookmarks
+                .filter { bm in
+                    let afterStart = isFirstPart ? true : (bm.timestamp >= part.startTime)
+                    let beforeEnd = isLastPart ? true : (bm.timestamp < part.endTime)
+                    return afterStart && beforeEnd
+                }
+                .map { bm in
+                    MeetingBookmark(
+                        timestamp: max(0, bm.timestamp - part.startTime),
+                        label: bm.label,
+                        createdAt: bm.createdAt
+                    )
+                }
+
+            let partMinutes: MeetingMinutes?
+            if let summary = part.segmentSummary?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !summary.isEmpty {
+                partMinutes = MeetingMinutes(
+                    oneLineSummary: summary,
+                    tags: sourceRecord.minutes?.tags ?? ["meeting"],
+                    modelUsed: sourceRecord.minutes?.modelUsed ?? ""
+                )
+            } else {
+                partMinutes = nil
+            }
+
+            let partRecord = MeetingRecord(
+                title: "\(sourceRecord.title)（分段 \(part.index)/\(parts.count)）",
+                createdAt: sourceRecord.createdAt.addingTimeInterval(TimeInterval(part.index)),
+                duration: max(1, part.endTime - part.startTime),
+                audioFilePath: part.audioFilePath ?? sourceRecord.audioFilePath,
+                segments: shiftedSegs,
+                speakerAliases: sourceRecord.speakerAliases,
+                userNotes: sourceRecord.userNotes,
+                bookmarks: shiftedBookmarks,
+                minutes: partMinutes
+            )
+            upsertMeetingInMemory(partRecord)
+            recordsToSave.append(partRecord)
+        }
+
+        let db = store
+        Task {
+            for item in recordsToSave {
+                try? await db?.save(item)
+            }
+        }
+        showToast("已按录音分段拆分为 \(parts.count) 条独立会议记录")
+    }
+
+    private func materializeRecordingParts(for record: inout MeetingRecord) {
+        var parts = MeetingRecord.buildRecordingParts(
+            from: record.segments,
+            totalDuration: record.duration,
+            preservingExisting: record.recordingParts
+        )
+
+        if parts.count >= 2,
+           let sourcePath = record.audioFilePath,
+           FileManager.default.fileExists(atPath: sourcePath) {
+            let partsDir = AppSettings.appSupportDirectory()
+                .appendingPathComponent("Audio/Segments/\(record.id.uuidString)", isDirectory: true)
+            let sourceURL = URL(fileURLWithPath: sourcePath)
+
+            for i in parts.indices {
+                let partURL = partsDir.appendingPathComponent(String(format: "part_%02d.wav", parts[i].index))
+                if !FileManager.default.fileExists(atPath: partURL.path) {
+                    try? FileManager.default.createDirectory(at: partsDir, withIntermediateDirectories: true)
+                    try? AudioFileLoader.export16kMonoSlice(
+                        from: sourceURL,
+                        startTime: parts[i].startTime,
+                        endTime: max(parts[i].startTime + 0.2, parts[i].endTime),
+                        to: partURL
+                    )
+                }
+                if FileManager.default.fileExists(atPath: partURL.path) {
+                    parts[i].audioFilePath = partURL.path
+                }
+            }
+        }
+
+        record.recordingParts = parts
     }
 
     func sendChatQuestion() async {

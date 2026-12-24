@@ -79,7 +79,7 @@ public enum MeetingPromptBuilder {
         2. 保持简体中文输出，专有名词与代码/产品英文术语保留原样。
         3. \(styleHint)
         4. 若某类条目（如 decisions、actionItems、openQuestions）在逐字稿中没有明确内容，直接输出空数组 []，严禁输出照抄字段说明的占位词（如“已拍板的决策”“负责人姓名”“未提供”“待确认问题”“关键词标签”）或 summary: null 的空对象。
-        5. 只输出合法的 JSON 对象，不要包含额外解释文字，字段结构如下：
+        5. 只输出合法的 JSON 对象，不要包含额外解释文字；JSON 字符串值内部如需引用词语，请使用中文引号「」或“”，严禁在 JSON 字符串内部出现未转义的英文双引号 "。字段结构如下：
         {
           "suggestedTitle": "精炼准确的会议主题标题（6到18个字，不要带日期前缀）",
           "oneLineSummary": "一句话核心结论",
@@ -248,13 +248,22 @@ public enum MeetingPromptBuilder {
     static let openQuestionPlaceholders: Set<String> = ["待确认问题"]
     static let tagPlaceholders: Set<String> = ["关键词标签"]
 
-    /// 过滤空字符串、常见无效占位词及模板示例词
+    /// 过滤空字符串、常见无效占位词、JSON 语法碎片及模板示例词
     public static func sanitizeField(
         _ value: String?,
         invalidPlaceholders: Set<String> = []
     ) -> String? {
         guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines),
               !trimmed.isEmpty else {
+            return nil
+        }
+        let noTrailingComma = trimmed
+            .replacingOccurrences(of: #",\s*$"#, with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if noTrailingComma.isEmpty
+            || isPureJSONSyntaxToken(noTrailingComma)
+            || isBareJSONKeyValueLine(trimmed)
+            || noTrailingComma.lowercased() == "null" {
             return nil
         }
         let lowered = trimmed.lowercased()
@@ -265,6 +274,268 @@ public enum MeetingPromptBuilder {
             return nil
         }
         return trimmed
+    }
+
+    private static func isPureJSONSyntaxToken(_ value: String) -> Bool {
+        let compact = value.filter { !$0.isWhitespace }
+        guard !compact.isEmpty else { return true }
+        let jsonSyntaxChars: Set<Character> = ["[", "]", "{", "}", ",", ":", "\""]
+        return compact.allSatisfy { jsonSyntaxChars.contains($0) }
+    }
+
+    private static func isBareJSONKeyValueLine(_ value: String) -> Bool {
+        value.range(of: #"^"[A-Za-z_][A-Za-z0-9_]*"\s*:"#, options: .regularExpression) != nil
+    }
+
+    private static func isPureJSONBracketLine(_ line: String) -> Bool {
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed == "{" || trimmed == "}" || trimmed == "[" || trimmed == "]"
+            || trimmed == "}," || trimmed == "],"
+    }
+
+    private static func isJSONFragmentLine(_ value: String) -> Bool {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let fragmentTokens: Set<String> = ["[", "{", "}", "]", "},", "],", ","]
+        if fragmentTokens.contains(trimmed) {
+            return true
+        }
+        return trimmed.range(of: #"^"[A-Za-z_][A-Za-z0-9_]*"?\s*:"#, options: .regularExpression) != nil
+    }
+
+    /// 自愈本地数据库中已保存的逐行 JSON 碎片乱码纪要
+    public static func healFragmentedJSONMinutesIfNeeded(_ minutes: MeetingMinutes) -> MeetingMinutes {
+        let hasActionFragments = minutes.actionItems.contains { isJSONFragmentLine($0.title) }
+        let hasDecisionFragments = minutes.decisions.contains {
+            isJSONFragmentLine($0.summary) || ($0.rationale.map(isJSONFragmentLine) ?? false)
+        }
+        let hasTopicFragments = minutes.topics.contains { topic in
+            isJSONFragmentLine(topic.title)
+                || topic.keyPoints.contains(where: isJSONFragmentLine)
+                || topic.openQuestions.contains(where: isJSONFragmentLine)
+        }
+
+        guard hasActionFragments || hasDecisionFragments || hasTopicFragments else {
+            return minutes
+        }
+
+        let healedActions = hasActionFragments
+            ? healFragmentedActionItems(minutes.actionItems)
+            : minutes.actionItems
+        let healedDecisions = hasDecisionFragments
+            ? healFragmentedDecisions(minutes.decisions)
+            : minutes.decisions
+        let healedTopics = hasTopicFragments
+            ? healFragmentedTopics(minutes.topics)
+            : minutes.topics
+
+        return MeetingMinutes(
+            suggestedTitle: minutes.suggestedTitle,
+            oneLineSummary: minutes.oneLineSummary,
+            decisions: healedDecisions,
+            actionItems: healedActions,
+            topics: healedTopics,
+            tags: minutes.tags,
+            relatedMeetingTitles: minutes.relatedMeetingTitles,
+            generatedAt: minutes.generatedAt,
+            modelUsed: minutes.modelUsed
+        )
+    }
+
+    private static func parseJSONFragmentKeyValue(_ line: String) -> (key: String, value: String?)? {
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let regex = try? NSRegularExpression(pattern: #"^"([A-Za-z_][A-Za-z0-9_]*)"?\s*:\s*(.*)$"#),
+              let match = regex.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..., in: trimmed)),
+              let keyRange = Range(match.range(at: 1), in: trimmed),
+              let valRange = Range(match.range(at: 2), in: trimmed) else {
+            return nil
+        }
+
+        let key = String(trimmed[keyRange])
+        var rawVal = String(trimmed[valRange]).trimmingCharacters(in: .whitespacesAndNewlines)
+        if rawVal.isEmpty {
+            return (key, nil)
+        }
+
+        let noComma = rawVal
+            .replacingOccurrences(of: #",\s*$"#, with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if noComma.lowercased() == "null" || noComma == "[" || noComma == "{" || noComma == "[]" || noComma == "{}" {
+            return (key, nil)
+        }
+
+        if rawVal.hasPrefix("\"") {
+            rawVal.removeFirst()
+            if rawVal.hasSuffix("\",") {
+                rawVal.removeLast(2)
+            } else if rawVal.hasSuffix("\"") {
+                rawVal.removeLast()
+            } else if rawVal.hasSuffix(",") {
+                rawVal.removeLast()
+                if rawVal.hasSuffix("\"") {
+                    rawVal.removeLast()
+                }
+            }
+            let unescaped = unescapeJSONString(rawVal)
+            return (key, sanitizeField(unescaped))
+        }
+
+        return (key, sanitizeField(noComma))
+    }
+
+    private static func healFragmentedActionItems(_ items: [ActionItem]) -> [ActionItem] {
+        var result: [ActionItem] = []
+        var pendingTitle: String?
+        var pendingOwner: String?
+        var pendingDue: String?
+
+        func flushPending() {
+            defer {
+                pendingTitle = nil
+                pendingOwner = nil
+                pendingDue = nil
+            }
+            guard let title = sanitizeField(pendingTitle, invalidPlaceholders: actionTitlePlaceholders) else {
+                return
+            }
+            let owner = sanitizeField(pendingOwner, invalidPlaceholders: actionOwnerPlaceholders) ?? "待认领"
+            let due = sanitizeField(pendingDue, invalidPlaceholders: actionDueDatePlaceholders)
+            result.append(ActionItem(title: title, owner: owner, dueDateText: due))
+        }
+
+        for item in items {
+            let trimmed = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard isJSONFragmentLine(trimmed) else {
+                flushPending()
+                result.append(item)
+                continue
+            }
+
+            if isPureJSONBracketLine(trimmed) || trimmed == "," {
+                flushPending()
+                continue
+            }
+
+            if let kv = parseJSONFragmentKeyValue(trimmed) {
+                let lowerKey = kv.key.lowercased()
+                if actionTitleAliases.contains(where: { $0.lowercased() == lowerKey }) {
+                    if pendingTitle != nil {
+                        flushPending()
+                    }
+                    pendingTitle = kv.value
+                } else if actionOwnerAliases.contains(where: { $0.lowercased() == lowerKey }) {
+                    pendingOwner = kv.value
+                } else if actionDueAliases.contains(where: { $0.lowercased() == lowerKey }) {
+                    pendingDue = kv.value
+                }
+            }
+        }
+
+        flushPending()
+        return result
+    }
+
+    private static func healFragmentedDecisions(_ items: [DecisionItem]) -> [DecisionItem] {
+        var result: [DecisionItem] = []
+        var pendingSummary: String?
+        var pendingRationale: String?
+
+        func flushPending() {
+            defer {
+                pendingSummary = nil
+                pendingRationale = nil
+            }
+            guard let summary = sanitizeField(pendingSummary, invalidPlaceholders: decisionSummaryPlaceholders) else {
+                return
+            }
+            let rationale = sanitizeField(pendingRationale, invalidPlaceholders: decisionRationalePlaceholders)
+            result.append(DecisionItem(summary: summary, rationale: rationale))
+        }
+
+        for item in items {
+            let trimmed = item.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard isJSONFragmentLine(trimmed) else {
+                flushPending()
+                let cleanRationale: String?
+                if let rationale = item.rationale, isJSONFragmentLine(rationale) {
+                    cleanRationale = nil
+                } else {
+                    cleanRationale = item.rationale
+                }
+                result.append(DecisionItem(id: item.id, summary: item.summary, rationale: cleanRationale))
+                continue
+            }
+
+            if isPureJSONBracketLine(trimmed) || trimmed == "," {
+                flushPending()
+                continue
+            }
+
+            if let kv = parseJSONFragmentKeyValue(trimmed) {
+                let lowerKey = kv.key.lowercased()
+                if decisionSummaryAliases.contains(where: { $0.lowercased() == lowerKey }) {
+                    if pendingSummary != nil {
+                        flushPending()
+                    }
+                    pendingSummary = kv.value
+                } else if decisionRationaleAliases.contains(where: { $0.lowercased() == lowerKey }) {
+                    pendingRationale = kv.value
+                }
+            }
+        }
+
+        flushPending()
+        return result
+    }
+
+    private static func healFragmentedTopics(_ topics: [TopicSection]) -> [TopicSection] {
+        func cleanTopicList(_ lines: [String], extraPlaceholders: Set<String> = []) -> [String] {
+            lines.compactMap { raw in
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                if isJSONFragmentLine(trimmed) {
+                    return nil
+                }
+                var normalized = trimmed
+                if normalized.hasPrefix("\"") && (normalized.hasSuffix("\",") || normalized.hasSuffix("\"")) {
+                    normalized.removeFirst()
+                    if normalized.hasSuffix("\",") {
+                        normalized.removeLast(2)
+                    } else if normalized.hasSuffix("\"") {
+                        normalized.removeLast()
+                    }
+                    normalized = unescapeJSONString(normalized)
+                }
+                return sanitizeField(normalized, invalidPlaceholders: extraPlaceholders)
+            }
+        }
+
+        return topics.compactMap { topic in
+            let cleanPoints = cleanTopicList(topic.keyPoints)
+            let cleanQuestions = cleanTopicList(topic.openQuestions, extraPlaceholders: openQuestionPlaceholders)
+            let rawTitle = topic.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let isFragmentTitle = isJSONFragmentLine(rawTitle)
+                || (rawTitle.hasPrefix("\"") && rawTitle.hasSuffix("\""))
+
+            let cleanTitle: String?
+            if isFragmentTitle {
+                if cleanPoints.isEmpty && cleanQuestions.isEmpty {
+                    return nil
+                }
+                cleanTitle = rawTitle.lowercased().contains("question") ? "待确认问题" : "补充议题"
+            } else {
+                cleanTitle = sanitizeField(rawTitle, invalidPlaceholders: topicTitlePlaceholders)
+            }
+
+            if cleanTitle == nil && cleanPoints.isEmpty && cleanQuestions.isEmpty {
+                return nil
+            }
+            return TopicSection(
+                id: topic.id,
+                title: cleanTitle ?? "补充议题",
+                keyPoints: cleanPoints,
+                openQuestions: cleanQuestions
+            )
+        }
     }
 
     static func sanitizeMinutes(_ minutes: MeetingMinutes) -> MeetingMinutes {
@@ -387,6 +658,10 @@ public enum MeetingPromptBuilder {
             }
         }
 
+        if let salvaged = salvageMinutesFromBrokenJSON(cleaned, modelUsed: modelUsed) {
+            return salvaged
+        }
+
         return parseMarkdownFallback(cleaned, modelUsed: modelUsed)
     }
 
@@ -428,14 +703,51 @@ public enum MeetingPromptBuilder {
               let valueRange = Range(match.range(at: 1), in: text) else {
             return nil
         }
-        var value = String(text[valueRange])
-        value = value
-            .replacingOccurrences(of: #"\\n"#, with: " ")
-            .replacingOccurrences(of: #"\\r"#, with: "")
-            .replacingOccurrences(of: #"\\t"#, with: " ")
-            .replacingOccurrences(of: #"\\\""#, with: "\"")
-            .replacingOccurrences(of: #"\\\\"#, with: "\\")
-        return value.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawValue = String(text[valueRange])
+        return unescapeJSONString(rawValue).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func unescapeJSONString(_ raw: String) -> String {
+        var result = ""
+        result.reserveCapacity(raw.count)
+        let chars = Array(raw)
+        var idx = 0
+        while idx < chars.count {
+            let ch = chars[idx]
+            if ch == "\\", idx + 1 < chars.count {
+                let next = chars[idx + 1]
+                switch next {
+                case "n":
+                    result.append(" ")
+                    idx += 2
+                    continue
+                case "r":
+                    idx += 2
+                    continue
+                case "t":
+                    result.append(" ")
+                    idx += 2
+                    continue
+                case "\"":
+                    result.append("\"")
+                    idx += 2
+                    continue
+                case "\\":
+                    result.append("\\")
+                    idx += 2
+                    continue
+                case "/":
+                    result.append("/")
+                    idx += 2
+                    continue
+                default:
+                    break
+                }
+            }
+            result.append(ch)
+            idx += 1
+        }
+        return result
     }
 
     private static func countStreamingArrayItems(forKeys keys: [String], in text: String) -> Int {
@@ -508,32 +820,83 @@ public enum MeetingPromptBuilder {
             }
         }
 
-        if let firstBrace = cleaned.firstIndex(of: "{"),
-           let lastBrace = cleaned.lastIndex(of: "}"),
-           firstBrace <= lastBrace {
-            let span = String(cleaned[firstBrace...lastBrace])
-            if !candidates.contains(span) {
-                candidates.append(span)
-            }
-
-            var searchIdx = cleaned.index(after: firstBrace)
-            while searchIdx < lastBrace, let nextBrace = cleaned[searchIdx...lastBrace].firstIndex(of: "{") {
-                let sub = String(cleaned[nextBrace...lastBrace])
-                if sub.range(of: #"^\{\s*""#, options: .regularExpression) != nil && !candidates.contains(sub) {
-                    candidates.append(sub)
-                    if candidates.count >= 6 { break }
+        if let firstBrace = cleaned.firstIndex(of: "{") {
+            let fullFromFirstBrace = String(cleaned[firstBrace...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if let lastBrace = cleaned.lastIndex(of: "}"), firstBrace <= lastBrace {
+                let span = String(cleaned[firstBrace...lastBrace])
+                let afterLastBrace = String(cleaned[cleaned.index(after: lastBrace)...])
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if (!afterLastBrace.isEmpty || isJSONStructurallyUnclosed(span)), !fullFromFirstBrace.isEmpty {
+                    if let existingIdx = candidates.firstIndex(of: fullFromFirstBrace) {
+                        candidates.remove(at: existingIdx)
+                    }
+                    candidates.insert(fullFromFirstBrace, at: 0)
                 }
-                searchIdx = cleaned.index(after: nextBrace)
+
+                if !candidates.contains(span) {
+                    candidates.append(span)
+                }
+
+                var searchIdx = cleaned.index(after: firstBrace)
+                while searchIdx < lastBrace, let nextBrace = cleaned[searchIdx...lastBrace].firstIndex(of: "{") {
+                    let sub = String(cleaned[nextBrace...lastBrace])
+                    if sub.range(of: #"^\{\s*""#, options: .regularExpression) != nil && !candidates.contains(sub) {
+                        candidates.append(sub)
+                        if candidates.count >= 6 { break }
+                    }
+                    searchIdx = cleaned.index(after: nextBrace)
+                }
+            } else if !fullFromFirstBrace.isEmpty {
+                candidates.insert(fullFromFirstBrace, at: 0)
             }
         }
         return candidates
     }
 
+    private static func isJSONStructurallyUnclosed(_ input: String) -> Bool {
+        var inString = false
+        var escaped = false
+        var stack: [Character] = []
+
+        for ch in input {
+            if inString {
+                if escaped {
+                    escaped = false
+                } else if ch == "\\" {
+                    escaped = true
+                } else if ch == "\"" {
+                    inString = false
+                }
+                continue
+            }
+
+            switch ch {
+            case "\"":
+                inString = true
+            case "{", "[":
+                stack.append(ch)
+            case "}":
+                if stack.last == "{" { _ = stack.popLast() }
+            case "]":
+                if stack.last == "[" { _ = stack.popLast() }
+            default:
+                break
+            }
+        }
+        return inString || !stack.isEmpty
+    }
+
     private static func parseJSONDictionary(from candidate: String) -> [String: Any]? {
+        let closedOnly = closeTruncatedJSON(candidate)
+        let repairedAndClosed = closeTruncatedJSON(repairUnescapedInnerQuotesInJSON(candidate))
         let attempts = [
             candidate,
             removeTrailingCommasOutsideStrings(candidate),
-            removeTrailingCommasOutsideStrings(escapeRawControlCharsInJSONStrings(candidate))
+            removeTrailingCommasOutsideStrings(escapeRawControlCharsInJSONStrings(candidate)),
+            removeTrailingCommasOutsideStrings(closedOnly),
+            removeTrailingCommasOutsideStrings(escapeRawControlCharsInJSONStrings(closedOnly)),
+            removeTrailingCommasOutsideStrings(repairedAndClosed),
+            removeTrailingCommasOutsideStrings(escapeRawControlCharsInJSONStrings(repairedAndClosed))
         ]
         for text in attempts {
             if let data = text.data(using: .utf8),
@@ -543,6 +906,517 @@ public enum MeetingPromptBuilder {
             }
         }
         return nil
+    }
+
+    /// 修复 JSON 字符串内部未转义的英文双引号 `"`
+    private static func repairUnescapedInnerQuotesInJSON(_ input: String) -> String {
+        enum ContainerState {
+            case object(expectingKey: Bool)
+            case array
+        }
+
+        let chars = Array(input)
+        var result = ""
+        result.reserveCapacity(chars.count + 16)
+
+        var stack: [ContainerState] = []
+        var inString = false
+        var escaped = false
+        var currentStringIsKey = false
+        var idx = 0
+
+        while idx < chars.count {
+            let ch = chars[idx]
+
+            if inString {
+                if escaped {
+                    result.append(ch)
+                    escaped = false
+                    idx += 1
+                    continue
+                }
+                if ch == "\\" {
+                    result.append(ch)
+                    escaped = true
+                    idx += 1
+                    continue
+                }
+                if ch == "\"" {
+                    var lookahead = idx + 1
+                    while lookahead < chars.count && chars[lookahead].isWhitespace {
+                        lookahead += 1
+                    }
+                    let nextChar: Character? = lookahead < chars.count ? chars[lookahead] : nil
+
+                    var isValidClosingQuote = false
+                    if currentStringIsKey {
+                        isValidClosingQuote = (nextChar == ":")
+                    } else if nextChar == nil || nextChar == "}" || nextChar == "]" {
+                        isValidClosingQuote = true
+                    } else if nextChar == "," {
+                        var commaAhead = lookahead + 1
+                        while commaAhead < chars.count && chars[commaAhead].isWhitespace {
+                            commaAhead += 1
+                        }
+                        let afterComma: Character? = commaAhead < chars.count ? chars[commaAhead] : nil
+                        if let afterComma {
+                            switch stack.last {
+                            case .object:
+                                isValidClosingQuote = (afterComma == "\"" || afterComma == "}")
+                            case .array:
+                                isValidClosingQuote = (
+                                    afterComma == "\"" || afterComma == "{" || afterComma == "["
+                                        || afterComma == "]" || afterComma == "t" || afterComma == "f"
+                                        || afterComma == "n" || afterComma == "-"
+                                        || (afterComma.isASCII && afterComma.isNumber)
+                                )
+                            case nil:
+                                isValidClosingQuote = true
+                            }
+                        } else {
+                            // 逗号位于截断末尾
+                            isValidClosingQuote = true
+                        }
+                    }
+
+                    if isValidClosingQuote {
+                        result.append("\"")
+                        inString = false
+                        currentStringIsKey = false
+                    } else {
+                        result.append("\\\"")
+                    }
+                    idx += 1
+                    continue
+                }
+
+                result.append(ch)
+                idx += 1
+                continue
+            }
+
+            switch ch {
+            case "\"":
+                inString = true
+                if case .object(let expectingKey) = stack.last {
+                    currentStringIsKey = expectingKey
+                } else {
+                    currentStringIsKey = false
+                }
+            case "{":
+                stack.append(.object(expectingKey: true))
+            case "[":
+                stack.append(.array)
+            case "}":
+                if case .object = stack.last {
+                    _ = stack.popLast()
+                }
+            case "]":
+                if case .array = stack.last {
+                    _ = stack.popLast()
+                }
+            case ":":
+                if case .object = stack.last {
+                    stack[stack.count - 1] = .object(expectingKey: false)
+                }
+            case ",":
+                if case .object = stack.last {
+                    stack[stack.count - 1] = .object(expectingKey: true)
+                }
+            default:
+                break
+            }
+
+            result.append(ch)
+            idx += 1
+        }
+
+        return result
+    }
+
+    /// 自动补全被 `max_tokens` 截断的 JSON 末尾引号、悬空键值与缺失括号
+    private static func closeTruncatedJSON(_ input: String) -> String {
+        let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("{") else { return input }
+
+        var inString = false
+        var escaped = false
+        var stack: [Character] = []
+
+        for ch in trimmed {
+            if inString {
+                if escaped {
+                    escaped = false
+                } else if ch == "\\" {
+                    escaped = true
+                } else if ch == "\"" {
+                    inString = false
+                }
+                continue
+            }
+
+            switch ch {
+            case "\"":
+                inString = true
+            case "{", "[":
+                stack.append(ch)
+            case "}":
+                if stack.last == "{" { _ = stack.popLast() }
+            case "]":
+                if stack.last == "[" { _ = stack.popLast() }
+            default:
+                break
+            }
+        }
+
+        if stack.isEmpty && !inString {
+            return input
+        }
+
+        var repaired = trimmed
+        if inString {
+            if escaped && repaired.hasSuffix("\\") {
+                repaired.removeLast()
+            }
+            repaired.append("\"")
+        }
+
+        repaired = repaired.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if stack.last == "{" {
+            if repaired.range(of: #":\s*$"#, options: .regularExpression) != nil {
+                repaired.append(" null")
+            } else if let partialLiteralRange = repaired.range(
+                of: #"(?<=:)\s*(?:t|tr|tru|f|fa|fal|fals|n|nu|nul|-)\s*$"#,
+                options: .regularExpression
+            ) {
+                repaired.replaceSubrange(partialLiteralRange, with: " null")
+            } else if let danglingPairRange = repaired.range(
+                of: #",\s*"(?:[^"\\]|\\.)*"\s*$"#,
+                options: .regularExpression
+            ) {
+                repaired.removeSubrange(danglingPairRange)
+            } else if let firstDanglingKeyRange = repaired.range(
+                of: #"(?<=\{)\s*"(?:[^"\\]|\\.)*"\s*$"#,
+                options: .regularExpression
+            ) {
+                repaired.removeSubrange(firstDanglingKeyRange)
+            }
+        } else if stack.last == "[" {
+            if let partialArrayLiteralRange = repaired.range(
+                of: #"(?:,|(?<=\[))\s*(?:t|tr|tru|f|fa|fal|fals|n|nu|nul|-)\s*$"#,
+                options: .regularExpression
+            ) {
+                repaired.removeSubrange(partialArrayLiteralRange)
+            }
+        }
+
+        repaired = repaired.replacingOccurrences(of: #",\s*$"#, with: "", options: .regularExpression)
+
+        for opener in stack.reversed() {
+            repaired.append(opener == "{" ? "}" : "]")
+        }
+        return repaired
+    }
+
+    /// 当 JSON 修复后仍无法整块反序列化时，按结构化字段与区块抢救提取纪要，防止疑似 JSON 文本跌落到逐行 Markdown 拆解
+    private static func salvageMinutesFromBrokenJSON(_ text: String, modelUsed: String) -> MeetingMinutes? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let firstBrace = trimmed.firstIndex(of: "{"),
+              looksLikeJSONMinutes(trimmed) else {
+            return nil
+        }
+
+        let jsonSlice = String(trimmed[firstBrace...])
+        let repaired = repairUnescapedInnerQuotesInJSON(jsonSlice)
+        let topLevelOnly = extractTopLevelJSONScalarsRegion(from: repaired)
+
+        let suggestedTitle = extractStreamingJSONString(forKeys: titleAliases, in: topLevelOnly)
+            ?? extractStreamingJSONString(
+                forKeys: ["suggestedTitle", "suggested_title", "meetingTitle", "meeting_title", "会议标题"],
+                in: repaired
+            )
+        let oneLineSummary = extractStreamingJSONString(forKeys: summaryAliases, in: topLevelOnly)
+            ?? extractStreamingJSONString(
+                forKeys: [
+                    "oneLineSummary", "one_line_summary", "executiveSummary", "executive_summary",
+                    "一句话结论", "核心结论"
+                ],
+                in: repaired
+            )
+            ?? ""
+
+        var tags: [String] = []
+        if let tagsSlice = extractArraySlice(forKeys: tagAliases, in: repaired) {
+            tags = extractJSONStringLiterals(in: tagsSlice)
+        } else if let tagRegex = try? NSRegularExpression(pattern: #""tags"\s*:\s*\[([^\]]*)"#, options: [.caseInsensitive]),
+                  let match = tagRegex.firstMatch(in: repaired, range: NSRange(repaired.startIndex..., in: repaired)),
+                  let range = Range(match.range(at: 1), in: repaired) {
+            tags = extractJSONStringLiterals(in: String(repaired[range]))
+        }
+
+        var decisions: [DecisionItem] = []
+        if let decisionsSlice = extractArraySlice(forKeys: decisionAliases, in: repaired) {
+            let blocks = extractObjectBlocks(in: decisionsSlice)
+            if !blocks.isEmpty {
+                for block in blocks {
+                    if let summary = extractStreamingJSONString(forKeys: decisionSummaryAliases, in: block) {
+                        let rationale = extractStreamingJSONString(forKeys: decisionRationaleAliases, in: block)
+                        decisions.append(DecisionItem(summary: summary, rationale: rationale))
+                    }
+                }
+            } else {
+                for line in extractJSONStringLiterals(in: decisionsSlice) {
+                    decisions.append(DecisionItem(summary: line, rationale: nil))
+                }
+            }
+        }
+
+        var actionItems: [ActionItem] = []
+        if let actionsSlice = extractArraySlice(forKeys: actionAliases, in: repaired) {
+            let blocks = extractObjectBlocks(in: actionsSlice)
+            if !blocks.isEmpty {
+                for block in blocks {
+                    guard let title = extractStreamingJSONString(forKeys: actionTitleAliases, in: block) else {
+                        continue
+                    }
+                    let owner = extractStreamingJSONString(forKeys: actionOwnerAliases, in: block) ?? ""
+                    let dueRaw = extractStreamingJSONString(forKeys: actionDueAliases, in: block)
+                    let due = (dueRaw?.lowercased() == "null") ? nil : dueRaw
+                    actionItems.append(ActionItem(title: title, owner: owner, dueDateText: due))
+                }
+            } else {
+                for line in extractJSONStringLiterals(in: actionsSlice) {
+                    actionItems.append(parseActionString(line))
+                }
+            }
+        }
+
+        var topics: [TopicSection] = []
+        if let topicsSlice = extractArraySlice(forKeys: topicAliases, in: repaired) {
+            let blocks = extractObjectBlocks(in: topicsSlice)
+            for block in blocks {
+                let title = extractStreamingJSONString(forKeys: topicTitleAliases, in: block) ?? ""
+                let keyPoints = extractArraySlice(forKeys: topicKeyPointAliases, in: block)
+                    .map { extractJSONStringLiterals(in: $0) } ?? []
+                let openQuestions = extractArraySlice(forKeys: topicOpenQuestionAliases, in: block)
+                    .map { extractJSONStringLiterals(in: $0) } ?? []
+                topics.append(TopicSection(title: title, keyPoints: keyPoints, openQuestions: openQuestions))
+            }
+        }
+
+        return sanitizeMinutes(
+            MeetingMinutes(
+                suggestedTitle: suggestedTitle,
+                oneLineSummary: oneLineSummary,
+                decisions: decisions,
+                actionItems: actionItems,
+                topics: topics,
+                tags: tags,
+                generatedAt: Date(),
+                modelUsed: modelUsed
+            )
+        )
+    }
+
+    private static func looksLikeJSONMinutes(_ text: String) -> Bool {
+        guard text.contains("{") else { return false }
+        let keys = titleAliases + summaryAliases + tagAliases + decisionAliases + actionAliases + topicAliases
+        let escapedKeys = keys.map { NSRegularExpression.escapedPattern(for: $0) }.joined(separator: "|")
+        let pattern = #""(?:"# + escapedKeys + #")"\s*:"#
+        return text.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
+    private static func extractTopLevelJSONScalarsRegion(from text: String) -> String {
+        var result = ""
+        result.reserveCapacity(min(text.count, 1024))
+        var inString = false
+        var escaped = false
+        var braceDepth = 0
+        var bracketDepth = 0
+
+        for ch in text {
+            if inString {
+                if braceDepth == 1 && bracketDepth == 0 {
+                    result.append(ch)
+                }
+                if escaped {
+                    escaped = false
+                } else if ch == "\\" {
+                    escaped = true
+                } else if ch == "\"" {
+                    inString = false
+                }
+                continue
+            }
+
+            switch ch {
+            case "\"":
+                inString = true
+                if braceDepth == 1 && bracketDepth == 0 {
+                    result.append(ch)
+                }
+            case "{":
+                braceDepth += 1
+                if braceDepth == 1 && bracketDepth == 0 {
+                    result.append(ch)
+                }
+            case "}":
+                if braceDepth == 1 && bracketDepth == 0 {
+                    result.append(ch)
+                }
+                braceDepth = max(0, braceDepth - 1)
+            case "[":
+                bracketDepth += 1
+            case "]":
+                bracketDepth = max(0, bracketDepth - 1)
+            default:
+                if braceDepth == 1 && bracketDepth == 0 {
+                    result.append(ch)
+                }
+            }
+        }
+        return result
+    }
+
+    private static func extractArraySlice(forKeys keys: [String], in text: String) -> String? {
+        guard !text.isEmpty else { return nil }
+        let escapedKeys = keys.map { NSRegularExpression.escapedPattern(for: $0) }.joined(separator: "|")
+        let pattern = #""(?:"# + escapedKeys + #")"\s*:\s*\["#
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
+              let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+              let startRange = Range(match.range, in: text) else {
+            return nil
+        }
+
+        var bracketDepth = 1
+        var inString = false
+        var escaped = false
+        let sliceStart = startRange.upperBound
+        var idx = sliceStart
+
+        while idx < text.endIndex {
+            let ch = text[idx]
+            if inString {
+                if escaped {
+                    escaped = false
+                } else if ch == "\\" {
+                    escaped = true
+                } else if ch == "\"" {
+                    inString = false
+                }
+                idx = text.index(after: idx)
+                continue
+            }
+
+            switch ch {
+            case "\"":
+                inString = true
+            case "[":
+                bracketDepth += 1
+            case "]":
+                bracketDepth -= 1
+                if bracketDepth == 0 {
+                    return String(text[sliceStart..<idx])
+                }
+            default:
+                break
+            }
+            idx = text.index(after: idx)
+        }
+        return String(text[sliceStart...])
+    }
+
+    private static func extractObjectBlocks(in arraySlice: String) -> [String] {
+        var blocks: [String] = []
+        var inString = false
+        var escaped = false
+        var braceDepth = 0
+        var blockStart: String.Index?
+
+        var idx = arraySlice.startIndex
+        while idx < arraySlice.endIndex {
+            let ch = arraySlice[idx]
+            if inString {
+                if escaped {
+                    escaped = false
+                } else if ch == "\\" {
+                    escaped = true
+                } else if ch == "\"" {
+                    inString = false
+                }
+                idx = arraySlice.index(after: idx)
+                continue
+            }
+
+            switch ch {
+            case "\"":
+                inString = true
+            case "{":
+                if braceDepth == 0 {
+                    blockStart = idx
+                }
+                braceDepth += 1
+            case "}":
+                if braceDepth > 0 {
+                    braceDepth -= 1
+                    if braceDepth == 0, let start = blockStart {
+                        blocks.append(String(arraySlice[start...idx]))
+                        blockStart = nil
+                    }
+                }
+            default:
+                break
+            }
+            idx = arraySlice.index(after: idx)
+        }
+
+        if let start = blockStart {
+            blocks.append(String(arraySlice[start...]))
+        }
+        return blocks
+    }
+
+    private static func extractJSONStringLiterals(in slice: String) -> [String] {
+        var results: [String] = []
+        var inString = false
+        var escaped = false
+        var current = ""
+
+        for ch in slice {
+            if inString {
+                if escaped {
+                    switch ch {
+                    case "n": current.append(" ")
+                    case "r": break
+                    case "t": current.append(" ")
+                    case "\"": current.append("\"")
+                    case "\\": current.append("\\")
+                    case "/": current.append("/")
+                    default:
+                        current.append("\\")
+                        current.append(ch)
+                    }
+                    escaped = false
+                } else if ch == "\\" {
+                    escaped = true
+                } else if ch == "\"" {
+                    inString = false
+                    results.append(current)
+                    current = ""
+                } else {
+                    current.append(ch)
+                }
+            } else if ch == "\"" {
+                inString = true
+                current = ""
+            }
+        }
+
+        if inString && !current.isEmpty {
+            results.append(current)
+        }
+        return results
     }
 
     private static func escapeRawControlCharsInJSONStrings(_ input: String) -> String {
@@ -919,6 +1793,7 @@ public enum MeetingPromptBuilder {
         for rawLine in plain.components(separatedBy: .newlines) {
             let line = rawLine.trimmingCharacters(in: .whitespaces)
             guard !line.isEmpty else { continue }
+            if isPureJSONBracketLine(line) { continue }
 
             if let parsedHeading = extractMarkdownHeading(line) {
                 sawHeading = true
@@ -1124,7 +1999,12 @@ public enum MeetingPromptBuilder {
            let match = colonRegex.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)),
            let titleRange = Range(match.range(at: 1), in: line) {
             let candidateTitle = String(line[titleRange]).trimmingCharacters(in: .whitespacesAndNewlines)
-            if classifyMarkdownHeading(candidateTitle) != .topic {
+            if !candidateTitle.contains("\""),
+               !candidateTitle.contains("{"),
+               !candidateTitle.contains("}"),
+               !candidateTitle.contains("["),
+               !candidateTitle.contains("]"),
+               classifyMarkdownHeading(candidateTitle) != .topic {
                 var inline: String?
                 if match.range(at: 2).location != NSNotFound, let contentRange = Range(match.range(at: 2), in: line) {
                     let candidateInline = String(line[contentRange]).trimmingCharacters(in: .whitespacesAndNewlines)

@@ -231,6 +231,7 @@ struct MinutesAgentPaneView: View {
                 if isGeneratingMinutesInProgress {
                     streamingMinutesDashboard
                 } else if let minutes = record.minutes {
+                    let recordingParts = record.effectiveRecordingParts
                     minutesOverviewGrid(minutes)
 
                     if selectedSectionFilter == .all {
@@ -243,6 +244,10 @@ struct MinutesAgentPaneView: View {
 
                     if selectedSectionFilter == .all || selectedSectionFilter == .actions {
                         actionItemsCard(minutes)
+                    }
+
+                    if recordingParts.count >= 2 && (selectedSectionFilter == .all || selectedSectionFilter == .topics) {
+                        recordingPartsTimelineCard(recordingParts)
                     }
 
                     if selectedSectionFilter == .all || selectedSectionFilter == .topics {
@@ -1600,6 +1605,125 @@ struct MinutesAgentPaneView: View {
                 hoveredActionItemID = nil
             }
         }
+    }
+
+    private func recordingPartsTimelineCard(_ parts: [RecordingSegmentPart]) -> some View {
+        AxisSectionCard(
+            title: "多录音分段纪要时间轴",
+            subtitle: "长会议按 15 分钟 / 3800 字自动分段提炼",
+            icon: "rectangle.split.3x1",
+            accent: .teal,
+            countBadge: parts.count
+        ) {
+            VStack(alignment: .leading, spacing: 10) {
+                ForEach(parts) { part in
+                    recordingPartTimelineRow(part)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func recordingPartTimelineRow(_ part: RecordingSegmentPart) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .center, spacing: 8) {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        HStack(spacing: 5) {
+                            ZStack {
+                                Circle()
+                                    .fill(Color.teal.opacity(0.16))
+                                    .frame(width: 20, height: 20)
+                                    .overlay(
+                                        Circle()
+                                            .strokeBorder(Color.teal.opacity(0.32), lineWidth: 0.75)
+                                    )
+                                Text("\(part.index)")
+                                    .font(.system(size: 10.5, weight: .bold, design: .rounded))
+                                    .monospacedDigit()
+                                    .foregroundStyle(.teal)
+                            }
+                            Text("分段 \(part.index)")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.teal)
+                                .lineLimit(1)
+                        }
+                        .fixedSize()
+
+                        AxisBadgePill(
+                            text: part.formattedTimeRange,
+                            icon: "clock",
+                            color: .secondary
+                        )
+
+                        AxisBadgePill(
+                            text: "\(part.characterCount) 字",
+                            icon: "text.alignleft",
+                            color: .blue
+                        )
+
+                        if part.audioFilePath != nil {
+                            AxisBadgePill(
+                                text: "已切片 WAV",
+                                icon: "waveform",
+                                color: .teal,
+                                prominent: true
+                            )
+                        }
+                    }
+                    .padding(.vertical, 1)
+                }
+                .fixedSize(horizontal: false, vertical: true)
+
+                if let audioPath = record.audioFilePath {
+                    Button {
+                        viewModel.playback.seek(to: part.startTime, path: audioPath, autoPlay: true)
+                    } label: {
+                        Label("跳播该段", systemImage: "play.circle.fill")
+                            .font(.caption2.weight(.semibold))
+                            .lineLimit(1)
+                            .foregroundStyle(.teal)
+                            .padding(.horizontal, 8.5)
+                            .padding(.vertical, 4)
+                            .background(Color.teal.opacity(0.12), in: Capsule())
+                            .overlay(
+                                Capsule()
+                                    .strokeBorder(Color.teal.opacity(0.28), lineWidth: 0.75)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .fixedSize()
+                    .help("从 \(part.formattedTimeRange) 起点开始播放")
+                }
+            }
+
+            if let summary = part.segmentSummary?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !summary.isEmpty {
+                Text(summary)
+                    .font(.callout)
+                    .lineSpacing(2.5)
+                    .foregroundStyle(.primary)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                Text("点击右上角「重新生成」，将按此录音分段逐段提炼阶段摘要后汇总全局纪要")
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .padding(11)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            Color(nsColor: .textBackgroundColor).opacity(0.65),
+            in: RoundedRectangle(cornerRadius: AxisTheme.innerCornerRadius, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: AxisTheme.innerCornerRadius, style: .continuous)
+                .strokeBorder(Color.teal.opacity(0.18), lineWidth: 0.85)
+        )
     }
 
     private func topicsCard(_ minutes: MeetingMinutes) -> some View {

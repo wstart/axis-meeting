@@ -28,6 +28,8 @@ private final class StreamingBuffer: @unchecked Sendable {
 }
 
 public actor MeetingAgentOrchestrator {
+    public static let singlePassMaxChars: Int = 4_200
+
     private let store: MeetingStore
     private let toolExecutor: NativeAgentToolExecutor
 
@@ -42,8 +44,24 @@ public actor MeetingAgentOrchestrator {
         engine: any LLMEngine,
         onProgress: (@Sendable (AgentProgress) -> Void)? = nil
     ) async throws -> (minutes: MeetingMinutes, newProposals: [AgentToolProposal]) {
+        let result = try await generateMinutesWithParts(
+            for: record,
+            template: template,
+            engine: engine,
+            onProgress: onProgress
+        )
+        return (result.minutes, result.newProposals)
+    }
+
+    public func generateMinutesWithParts(
+        for record: MeetingRecord,
+        template: MarkdownTemplateStyle,
+        engine: any LLMEngine,
+        onProgress: (@Sendable (AgentProgress) -> Void)? = nil
+    ) async throws -> (minutes: MeetingMinutes, newProposals: [AgentToolProposal], updatedParts: [RecordingSegmentPart]) {
         try Task.checkCancellation()
 
+        var updatedParts = record.effectiveRecordingParts
         let fullTranscript = record.plainTranscriptText
         let trimmedNotes = record.userNotes.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !fullTranscript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !trimmedNotes.isEmpty else {
@@ -52,7 +70,8 @@ public actor MeetingAgentOrchestrator {
                     oneLineSummary: "暂无有效逐字稿内容。",
                     modelUsed: engine.displayName
                 ),
-                []
+                [],
+                updatedParts
             )
         }
 
@@ -66,28 +85,82 @@ public actor MeetingAgentOrchestrator {
             .map { "-《\($0.title)》：\($0.snippet)" }
             .joined(separator: "\n")
 
-        // 2. 判断是否需要 Map-Reduce 分块（例如 Apple FoundationModels 4K 窗口或超长 3 小时会议）
+        // 2. 判断是否需要按「录音分段」或字符预算执行 Map-Reduce
         let effectiveInput: String
         let maxChars = max(1800, engine.contextWindowChars)
-        if fullTranscript.count > maxChars {
-            let chunks = Self.splitTranscript(fullTranscript, maxChunkChars: maxChars)
-            var summaries: [String] = []
-            for (idx, chunk) in chunks.enumerated() {
-                try Task.checkCancellation()
-                onProgress?(AgentProgress(stage: "长会议分块压缩 (\(idx + 1)/\(chunks.count))..."))
-                let chunkReply = try await engine.generate(
-                    request: LLMGenerationRequest(
-                        systemPrompt: MeetingPromptBuilder.chunkSummarySystemPrompt(),
-                        userPrompt: "第 \(idx + 1)/\(chunks.count) 段会议记录：\n\(chunk)",
-                        maxTokens: 700,
-                        temperature: 0.15
-                    ),
-                    onToken: nil
-                )
-                try Task.checkCancellation()
-                summaries.append("【第 \(idx + 1) 段摘要】\n\(MeetingPromptBuilder.stripThinkingAndCodeFence(chunkReply))")
+        let singlePassLimit = min(maxChars, Self.singlePassMaxChars)
+        if updatedParts.count >= 2 || fullTranscript.count > singlePassLimit {
+            if updatedParts.count >= 2 {
+                var partSummaries: [String] = []
+                for idx in updatedParts.indices {
+                    try Task.checkCancellation()
+                    let part = updatedParts[idx]
+                    let partTranscript = record.plainTranscriptText(for: part)
+                    guard !partTranscript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                        continue
+                    }
+
+                    onProgress?(AgentProgress(
+                        stage: "正在提炼录音分段 \(idx + 1)/\(updatedParts.count) (\(part.formattedTimeRange))..."
+                    ))
+
+                    let cleanPartSummary: String
+                    if partTranscript.count > maxChars {
+                        let subChunks = Self.splitTranscript(partTranscript, maxChunkChars: maxChars)
+                        var subSummaries: [String] = []
+                        for (subIdx, chunk) in subChunks.enumerated() {
+                            try Task.checkCancellation()
+                            let chunkReply = try await engine.generate(
+                                request: LLMGenerationRequest(
+                                    systemPrompt: MeetingPromptBuilder.chunkSummarySystemPrompt(),
+                                    userPrompt: "录音分段 \(part.index)/\(updatedParts.count)（\(part.formattedTimeRange)）第 \(subIdx + 1)/\(subChunks.count) 块：\n\(chunk)",
+                                    maxTokens: 1400,
+                                    temperature: 0.15
+                                ),
+                                onToken: nil
+                            )
+                            try Task.checkCancellation()
+                            subSummaries.append(MeetingPromptBuilder.stripThinkingAndCodeFence(chunkReply))
+                        }
+                        cleanPartSummary = subSummaries.joined(separator: "\n")
+                    } else {
+                        let partReply = try await engine.generate(
+                            request: LLMGenerationRequest(
+                                systemPrompt: MeetingPromptBuilder.chunkSummarySystemPrompt(),
+                                userPrompt: "录音分段 \(part.index)/\(updatedParts.count)（\(part.formattedTimeRange)）：\n\(partTranscript)",
+                                maxTokens: 1400,
+                                temperature: 0.15
+                            ),
+                            onToken: nil
+                        )
+                        try Task.checkCancellation()
+                        cleanPartSummary = MeetingPromptBuilder.stripThinkingAndCodeFence(partReply)
+                    }
+
+                    updatedParts[idx].segmentSummary = cleanPartSummary
+                    partSummaries.append("【录音分段 \(part.index)（\(part.formattedTimeRange)）】\n\(cleanPartSummary)")
+                }
+                effectiveInput = partSummaries.isEmpty ? fullTranscript : partSummaries.joined(separator: "\n\n")
+            } else {
+                let chunks = Self.splitTranscript(fullTranscript, maxChunkChars: singlePassLimit)
+                var summaries: [String] = []
+                for (idx, chunk) in chunks.enumerated() {
+                    try Task.checkCancellation()
+                    onProgress?(AgentProgress(stage: "长会议分块压缩 (\(idx + 1)/\(chunks.count))..."))
+                    let chunkReply = try await engine.generate(
+                        request: LLMGenerationRequest(
+                            systemPrompt: MeetingPromptBuilder.chunkSummarySystemPrompt(),
+                            userPrompt: "第 \(idx + 1)/\(chunks.count) 段会议记录：\n\(chunk)",
+                            maxTokens: 1200,
+                            temperature: 0.15
+                        ),
+                        onToken: nil
+                    )
+                    try Task.checkCancellation()
+                    summaries.append("【第 \(idx + 1) 段摘要】\n\(MeetingPromptBuilder.stripThinkingAndCodeFence(chunkReply))")
+                }
+                effectiveInput = summaries.joined(separator: "\n\n")
             }
-            effectiveInput = summaries.joined(separator: "\n\n")
         } else {
             effectiveInput = fullTranscript
         }
@@ -109,7 +182,7 @@ public actor MeetingAgentOrchestrator {
             request: LLMGenerationRequest(
                 systemPrompt: systemPrompt,
                 userPrompt: userPrompt,
-                maxTokens: 2400,
+                maxTokens: 6144,
                 temperature: 0.2
             ),
             onToken: { token in
@@ -133,7 +206,7 @@ public actor MeetingAgentOrchestrator {
             )
         }
 
-        return (minutes, proposals)
+        return (minutes, proposals, updatedParts)
     }
 
     public func askAgent(
@@ -154,12 +227,32 @@ public actor MeetingAgentOrchestrator {
             .joined(separator: "\n")
 
         let maxTranscriptChars = max(1600, engine.contextWindowChars - 1200)
-        let transcriptSlice = String(record.plainTranscriptText.prefix(maxTranscriptChars))
+        let fullTranscript = record.plainTranscriptText
+        let parts = record.effectiveRecordingParts
+        let partsOverview = Self.buildPartSummariesOverview(from: parts)
+        let transcriptSlice: String
+        if fullTranscript.count > maxTranscriptChars || (parts.count >= 2 && fullTranscript.count > maxTranscriptChars) {
+            if parts.count >= 2 {
+                transcriptSlice = Self.selectRelevantTranscriptSlice(
+                    question: question,
+                    record: record,
+                    parts: parts,
+                    budget: maxTranscriptChars
+                )
+            } else {
+                transcriptSlice = String(fullTranscript.prefix(maxTranscriptChars))
+            }
+        } else {
+            transcriptSlice = fullTranscript
+        }
 
         var contextParts: [String] = [
             "【当前会议】\(record.title)",
             "【一句话结论】\(record.minutes?.oneLineSummary ?? "暂未生成")"
         ]
+        if !partsOverview.isEmpty && fullTranscript.count > maxTranscriptChars {
+            contextParts.append("【全会议录音分段概览】\n\(partsOverview)")
+        }
         if let items = record.minutes?.actionItems, !items.isEmpty {
             let list = items.map { "- @\(record.resolvedSpeakerName(for: $0.owner)): \($0.title)" }.joined(separator: "\n")
             contextParts.append("【行动项】\n\(list)")
@@ -236,5 +329,84 @@ public actor MeetingAgentOrchestrator {
             chunks.append(current)
         }
         return chunks
+    }
+
+    private static func buildPartSummariesOverview(from parts: [RecordingSegmentPart]) -> String {
+        parts.compactMap { part -> String? in
+            guard let summary = part.segmentSummary?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !summary.isEmpty else {
+                return nil
+            }
+            return "- 录音分段 \(part.index)（\(part.formattedTimeRange)）：\(summary)"
+        }
+        .joined(separator: "\n")
+    }
+
+    private static func selectRelevantTranscriptSlice(
+        question: String,
+        record: MeetingRecord,
+        parts: [RecordingSegmentPart],
+        budget: Int
+    ) -> String {
+        let terms = extractSearchTerms(from: question)
+        let scored = parts.map { part -> (part: RecordingSegmentPart, text: String, score: Int) in
+            let text = record.plainTranscriptText(for: part)
+            let searchable = (text + "\n" + (part.segmentSummary ?? "")).lowercased()
+            var score = 0
+            for term in terms where searchable.contains(term) {
+                score += term.count >= 3 ? 3 : 2
+            }
+            return (part, text, score)
+        }
+        .sorted { lhs, rhs in
+            if lhs.score != rhs.score {
+                return lhs.score > rhs.score
+            }
+            return lhs.part.index < rhs.part.index
+        }
+
+        var selected: [(part: RecordingSegmentPart, text: String)] = []
+        var usedChars = 0
+        for item in scored {
+            guard !item.text.isEmpty else { continue }
+            let header = "【录音分段 \(item.part.index)（\(item.part.formattedTimeRange)）】\n"
+            let blockCost = header.count + item.text.count + 2
+            if selected.isEmpty && blockCost > budget {
+                let allowedTextChars = max(200, budget - header.count)
+                selected.append((item.part, String(item.text.prefix(allowedTextChars))))
+                break
+            }
+            if usedChars + blockCost <= budget {
+                selected.append((item.part, item.text))
+                usedChars += blockCost
+            }
+        }
+
+        return selected
+            .sorted { $0.part.index < $1.part.index }
+            .map { "【录音分段 \($0.part.index)（\($0.part.formattedTimeRange)）】\n\($0.text)" }
+            .joined(separator: "\n\n")
+    }
+
+    private static func extractSearchTerms(from query: String) -> [String] {
+        let lower = query.lowercased()
+        let rawTokens = lower.components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }
+        var terms = Set<String>()
+        for token in rawTokens {
+            if token.count >= 2 {
+                terms.insert(token)
+            }
+            let scalars = Array(token)
+            if scalars.count >= 2 {
+                for i in 0..<(scalars.count - 1) {
+                    let pair = String(scalars[i...i + 1])
+                    if pair.unicodeScalars.contains(where: { $0.value >= 0x4E00 && $0.value <= 0x9FFF }) {
+                        terms.insert(pair)
+                    }
+                }
+            }
+        }
+        return Array(terms)
     }
 }

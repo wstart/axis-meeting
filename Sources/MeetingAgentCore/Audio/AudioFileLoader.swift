@@ -33,13 +33,77 @@ public struct LoadedAudioData: Sendable {
 public enum AudioFileLoader {
     public static let targetSampleRate: Double = 16_000
 
-    public static func load16kMonoSamples(from url: URL) throws -> LoadedAudioData {
+    public static func inspectDuration(of url: URL) throws -> TimeInterval {
         let audioFile = try AVAudioFile(forReading: url)
-        let sourceFormat = audioFile.processingFormat
-        let totalFrames = AVAudioFrameCount(audioFile.length)
-        guard totalFrames > 0 else {
+        let sampleRate = audioFile.processingFormat.sampleRate
+        guard audioFile.length > 0, sampleRate > 0 else {
             throw AudioLoadError.emptyAudio
         }
+        return Double(audioFile.length) / sampleRate
+    }
+
+    public static func load16kMonoSamples(from url: URL) throws -> LoadedAudioData {
+        let audioFile = try AVAudioFile(forReading: url)
+        guard audioFile.length > 0 else {
+            throw AudioLoadError.emptyAudio
+        }
+        return try readAndResampleWindow(
+            audioFile: audioFile,
+            startFrame: 0,
+            maxSourceFrames: audioFile.length
+        )
+    }
+
+    public static func load16kMonoWindow(
+        from url: URL,
+        startTime: TimeInterval,
+        maxDuration: TimeInterval
+    ) throws -> LoadedAudioData {
+        let audioFile = try AVAudioFile(forReading: url)
+        let sourceFormat = audioFile.processingFormat
+        guard audioFile.length > 0, sourceFormat.sampleRate > 0 else {
+            throw AudioLoadError.emptyAudio
+        }
+        let startFrame = AVAudioFramePosition((max(0, startTime) * sourceFormat.sampleRate).rounded(.down))
+        let clampedStart = min(startFrame, audioFile.length)
+        guard clampedStart < audioFile.length else {
+            throw AudioLoadError.emptyAudio
+        }
+        let maxFrames = AVAudioFramePosition(max(0.1, maxDuration) * sourceFormat.sampleRate)
+        return try readAndResampleWindow(
+            audioFile: audioFile,
+            startFrame: clampedStart,
+            maxSourceFrames: maxFrames
+        )
+    }
+
+    public static func export16kMonoSlice(
+        from sourceURL: URL,
+        startTime: TimeInterval,
+        endTime: TimeInterval,
+        to destinationURL: URL
+    ) throws {
+        let window = try load16kMonoWindow(
+            from: sourceURL,
+            startTime: startTime,
+            maxDuration: max(0.1, endTime - startTime)
+        )
+        try write16kMonoWAV(samples: window.samples, to: destinationURL)
+    }
+
+    private static func readAndResampleWindow(
+        audioFile: AVAudioFile,
+        startFrame: AVAudioFramePosition,
+        maxSourceFrames: AVAudioFramePosition
+    ) throws -> LoadedAudioData {
+        let sourceFormat = audioFile.processingFormat
+        let remainingFrames = audioFile.length - startFrame
+        let targetSourceFrames = min(maxSourceFrames, remainingFrames)
+        guard targetSourceFrames > 0 else {
+            throw AudioLoadError.emptyAudio
+        }
+
+        audioFile.framePosition = startFrame
 
         guard let targetFormat = AVAudioFormat(
             commonFormat: .pcmFormatFloat32,
@@ -66,29 +130,38 @@ public enum AudioFileLoader {
         }
 
         var samples: [Float] = []
-        samples.reserveCapacity(Int(Double(totalFrames) * ratio) + 1024)
+        samples.reserveCapacity(Int(Double(targetSourceFrames) * ratio) + 1024)
 
-        final class EOFState: @unchecked Sendable { var reached = false }
-        let eof = EOFState()
-        while !eof.reached {
+        final class WindowReadState: @unchecked Sendable {
+            var reachedEOF = false
+            var framesRemaining: AVAudioFramePosition
+            init(framesRemaining: AVAudioFramePosition) {
+                self.framesRemaining = framesRemaining
+            }
+        }
+        let state = WindowReadState(framesRemaining: targetSourceFrames)
+        while !state.reachedEOF {
             var error: NSError?
             let status = converter.convert(to: outputBuffer, error: &error) { _, outStatus in
-                if eof.reached {
+                if state.reachedEOF || state.framesRemaining <= 0 {
+                    state.reachedEOF = true
                     outStatus.pointee = .endOfStream
                     return nil
                 }
                 do {
+                    let framesToRead = AVAudioFrameCount(min(AVAudioFramePosition(chunkSize), state.framesRemaining))
                     inputBuffer.frameLength = 0
-                    try audioFile.read(into: inputBuffer, frameCount: chunkSize)
+                    try audioFile.read(into: inputBuffer, frameCount: framesToRead)
                     if inputBuffer.frameLength == 0 {
-                        eof.reached = true
+                        state.reachedEOF = true
                         outStatus.pointee = .endOfStream
                         return nil
                     }
+                    state.framesRemaining -= AVAudioFramePosition(inputBuffer.frameLength)
                     outStatus.pointee = .haveData
                     return inputBuffer
                 } catch {
-                    eof.reached = true
+                    state.reachedEOF = true
                     outStatus.pointee = .endOfStream
                     return nil
                 }

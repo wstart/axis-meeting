@@ -185,84 +185,192 @@ public actor FluidAudioEngine: TranscriptionEngine {
         localeIdentifier: String,
         onProgress: (@Sendable (TranscriptionProgress) -> Void)?
     ) async throws -> [TranscriptSegment] {
-        onProgress?(TranscriptionProgress(stage: "加载并重采样音频至 16kHz...", fractionCompleted: 0.05))
-        let audio = try AudioFileLoader.load16kMonoSamples(from: url)
-        guard !audio.samples.isEmpty else {
-            throw FluidAudioEngineError.emptyAudio
+        let totalDuration = try AudioFileLoader.inspectDuration(of: url)
+        if totalDuration <= 720 {
+            onProgress?(TranscriptionProgress(stage: "加载并重采样音频至 16kHz...", fractionCompleted: 0.05))
+            let audio = try AudioFileLoader.load16kMonoSamples(from: url)
+            guard !audio.samples.isEmpty else {
+                throw FluidAudioEngineError.emptyAudio
+            }
+
+            let manager = try await ensureSenseVoiceManager(onProgress: onProgress, fraction: 0.15)
+            let windows = Self.segmentSpeechWindows(
+                samples: audio.samples,
+                sampleRate: audio.sampleRate
+            )
+            guard !windows.isEmpty else {
+                return []
+            }
+
+            var rawSegments: [TranscriptSegment] = []
+            for (idx, window) in windows.enumerated() {
+                let progress = 0.2 + 0.55 * (Double(idx) / Double(max(1, windows.count)))
+                onProgress?(TranscriptionProgress(
+                    stage: "ANE 离线转写中 (\(idx + 1)/\(windows.count))...",
+                    fractionCompleted: progress
+                ))
+
+                let slice = Array(audio.samples[window.startSample..<window.endSample])
+                let result = try await manager.transcribeDetailed(audio: slice)
+                let cleaned = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !cleaned.isEmpty else { continue }
+
+                rawSegments.append(
+                    TranscriptSegment(
+                        startTime: Double(window.startSample) / audio.sampleRate,
+                        endTime: Double(window.endSample) / audio.sampleRate,
+                        speakerID: defaultSpeakerID,
+                        text: cleaned,
+                        source: source
+                    )
+                )
+            }
+
+            var finalSegments = rawSegments
+            if enableDiarization && source != .microphone && !rawSegments.isEmpty && audio.duration >= 3.0 {
+                onProgress?(TranscriptionProgress(stage: "正在运行端侧说话人分离 (Pyannote ANE)...", fractionCompleted: 0.82))
+                finalSegments = await applyDiarization(
+                    to: rawSegments,
+                    samples: audio.samples,
+                    timeOffset: 0
+                )
+            }
+
+            onProgress?(TranscriptionProgress(stage: "转写完成", fractionCompleted: 1.0))
+            return TranscriptPostProcessor.mergeSortedSegments(finalSegments)
         }
 
-        // 1. 优先从本机目录直接零联网加载 SenseVoiceSmall CoreML 模型
+        // 长录音（> 12 分钟，如 1 小时会议）采用 10 分钟滑窗读取与分窗说话人分离，避免整包加载与 O(N^2) 聚类卡死
+        onProgress?(TranscriptionProgress(stage: "准备分段离线转写引擎...", fractionCompleted: 0.05))
+        let manager = try await ensureSenseVoiceManager(onProgress: onProgress, fraction: 0.12)
+
+        let windowDuration: TimeInterval = 600
+        let totalWindows = max(1, Int(ceil(totalDuration / windowDuration)))
+        var allSegments: [TranscriptSegment] = []
+
+        for winIdx in 0..<totalWindows {
+            try Task.checkCancellation()
+            let windowStart = TimeInterval(winIdx) * windowDuration
+            let baseProgress = 0.15 + 0.82 * (Double(winIdx) / Double(totalWindows))
+            let windowSpan = 0.82 / Double(totalWindows)
+
+            onProgress?(TranscriptionProgress(
+                stage: "分段离线转写 [分段 \(winIdx + 1)/\(totalWindows)]...",
+                fractionCompleted: baseProgress
+            ))
+
+            let windowAudio: LoadedAudioData
+            do {
+                windowAudio = try AudioFileLoader.load16kMonoWindow(
+                    from: url,
+                    startTime: windowStart,
+                    maxDuration: windowDuration
+                )
+            } catch AudioLoadError.emptyAudio where winIdx > 0 {
+                continue
+            }
+            guard !windowAudio.samples.isEmpty else { continue }
+
+            let speechWindows = Self.segmentSpeechWindows(
+                samples: windowAudio.samples,
+                sampleRate: windowAudio.sampleRate
+            )
+            guard !speechWindows.isEmpty else { continue }
+
+            var windowRawSegments: [TranscriptSegment] = []
+            for (idx, speechWindow) in speechWindows.enumerated() {
+                try Task.checkCancellation()
+                let subProgress = baseProgress + windowSpan * 0.75 * (Double(idx) / Double(max(1, speechWindows.count)))
+                onProgress?(TranscriptionProgress(
+                    stage: "分段离线转写 [分段 \(winIdx + 1)/\(totalWindows)]...",
+                    fractionCompleted: subProgress
+                ))
+
+                let slice = Array(windowAudio.samples[speechWindow.startSample..<speechWindow.endSample])
+                let result = try await manager.transcribeDetailed(audio: slice)
+                let cleaned = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !cleaned.isEmpty else { continue }
+
+                windowRawSegments.append(
+                    TranscriptSegment(
+                        startTime: windowStart + Double(speechWindow.startSample) / windowAudio.sampleRate,
+                        endTime: windowStart + Double(speechWindow.endSample) / windowAudio.sampleRate,
+                        speakerID: defaultSpeakerID,
+                        text: cleaned,
+                        source: source
+                    )
+                )
+            }
+
+            var windowFinalSegments = windowRawSegments
+            if enableDiarization && source != .microphone && !windowRawSegments.isEmpty && windowAudio.duration >= 3.0 {
+                onProgress?(TranscriptionProgress(
+                    stage: "分段离线转写 [分段 \(winIdx + 1)/\(totalWindows)]...",
+                    fractionCompleted: baseProgress + windowSpan * 0.85
+                ))
+                windowFinalSegments = await applyDiarization(
+                    to: windowRawSegments,
+                    samples: windowAudio.samples,
+                    timeOffset: windowStart
+                )
+            }
+
+            allSegments.append(contentsOf: windowFinalSegments)
+        }
+
+        onProgress?(TranscriptionProgress(stage: "转写完成", fractionCompleted: 1.0))
+        return TranscriptPostProcessor.mergeSortedSegments(allSegments)
+    }
+
+    private func ensureSenseVoiceManager(
+        onProgress: (@Sendable (TranscriptionProgress) -> Void)?,
+        fraction: Double
+    ) async throws -> SenseVoiceManager {
         if senseVoice == nil {
             let localDir = Self.resolveDirectory(
                 custom: customSenseVoicePath,
                 fallback: Self.defaultSenseVoiceDirectory()
             )
             if SenseVoiceModels.modelsExist(at: localDir, precision: .fp16) {
-                onProgress?(TranscriptionProgress(stage: "从本地离线加载 SenseVoice CoreML 模型（首次需 ANE 编译约 2 分钟，后续秒开）...", fractionCompleted: 0.15))
+                onProgress?(TranscriptionProgress(stage: "从本地离线加载 SenseVoice CoreML 模型（首次需 ANE 编译约 2 分钟，后续秒开）...", fractionCompleted: fraction))
                 let loaded = try SenseVoiceModels.load(from: localDir, precision: .fp16)
                 senseVoice = SenseVoiceManager(models: loaded)
             } else {
-                onProgress?(TranscriptionProgress(stage: "首次下载并加载 SenseVoice CoreML 模型 (ANE)...", fractionCompleted: 0.15))
+                onProgress?(TranscriptionProgress(stage: "首次下载并加载 SenseVoice CoreML 模型 (ANE)...", fractionCompleted: fraction))
                 senseVoice = try await SenseVoiceManager.load(precision: .fp16)
             }
         }
         guard let manager = senseVoice else {
             throw FluidAudioEngineError.emptyAudio
         }
+        return manager
+    }
 
-        // 2. 按静音谷值切分语音段（每段 1.5s ~ 22s）
-        let windows = Self.segmentSpeechWindows(
-            samples: audio.samples,
-            sampleRate: audio.sampleRate
-        )
-        guard !windows.isEmpty else {
-            return []
-        }
-
-        // 3. 逐段运行 SenseVoice 推理
-        var rawSegments: [TranscriptSegment] = []
-        for (idx, window) in windows.enumerated() {
-            let progress = 0.2 + 0.55 * (Double(idx) / Double(max(1, windows.count)))
-            onProgress?(TranscriptionProgress(
-                stage: "ANE 离线转写中 (\(idx + 1)/\(windows.count))...",
-                fractionCompleted: progress
-            ))
-
-            let slice = Array(audio.samples[window.startSample..<window.endSample])
-            let result = try await manager.transcribeDetailed(audio: slice)
-            let cleaned = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !cleaned.isEmpty else { continue }
-
-            rawSegments.append(
-                TranscriptSegment(
-                    startTime: Double(window.startSample) / audio.sampleRate,
-                    endTime: Double(window.endSample) / audio.sampleRate,
-                    speakerID: defaultSpeakerID,
-                    text: cleaned,
-                    source: source
-                )
-            )
-        }
-
-        // 4. 若为系统音/导入单轨且开启说话人分离，则运行 OfflineDiarizerManager
-        var finalSegments = rawSegments
-        if enableDiarization && source != .microphone && !rawSegments.isEmpty && audio.duration >= 3.0 {
-            onProgress?(TranscriptionProgress(stage: "正在运行端侧说话人分离 (Pyannote ANE)...", fractionCompleted: 0.82))
-            do {
-                let turns = try await runOfflineDiarization(samples: audio.samples)
-                if !turns.isEmpty {
-                    finalSegments = TranscriptPostProcessor.assignSpeakers(
-                        segments: rawSegments,
-                        turns: turns
+    private func applyDiarization(
+        to segments: [TranscriptSegment],
+        samples: [Float],
+        timeOffset: TimeInterval
+    ) async -> [TranscriptSegment] {
+        do {
+            let turns = try await runOfflineDiarization(samples: samples)
+            guard !turns.isEmpty else { return segments }
+            let shiftedTurns = timeOffset == 0
+                ? turns
+                : turns.map {
+                    SpeakerTurn(
+                        speakerID: $0.speakerID,
+                        startTime: $0.startTime + timeOffset,
+                        endTime: $0.endTime + timeOffset
                     )
                 }
-            } catch {
-                // 说话人分离模型不可用时降级保留完整转写结果，不中断流程
-            }
+            return TranscriptPostProcessor.assignSpeakers(
+                segments: segments,
+                turns: shiftedTurns
+            )
+        } catch {
+            // 说话人分离模型不可用时降级保留完整转写结果，不中断流程
+            return segments
         }
-
-        onProgress?(TranscriptionProgress(stage: "转写完成", fractionCompleted: 1.0))
-        return TranscriptPostProcessor.mergeSortedSegments(finalSegments)
     }
 
     /// 静默预热本地 SenseVoiceSmall FP16 模型到 ANE/CoreML，消除首次实时字幕冷启动卡顿（绝不触发网络下载）

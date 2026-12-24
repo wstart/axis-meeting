@@ -20,6 +20,7 @@ struct TranscriptPaneView: View {
     @State private var scrubValue: TimeInterval = 0
 
     // In-pane Filter & Search
+    @State private var selectedRecordingPartIndex: Int?
     @State private var selectedSpeakerFilter: String?
     @State private var onlyStarred: Bool = false
     @State private var transcriptFilterText: String = ""
@@ -39,13 +40,25 @@ struct TranscriptPaneView: View {
 
     private let playbackRates: [Float] = [1.0, 1.25, 1.5, 2.0]
 
+    private var recordingParts: [RecordingSegmentPart] {
+        record.effectiveRecordingParts
+    }
+
     private var sortedSegments: [TranscriptSegment] {
         record.segments.sorted { $0.startTime < $1.startTime }
     }
 
     private var filteredSegments: [TranscriptSegment] {
+        let baseSegments: [TranscriptSegment]
+        if let partIdx = selectedRecordingPartIndex,
+           let targetPart = recordingParts.first(where: { $0.index == partIdx }) {
+            baseSegments = record.segments(in: targetPart).sorted { $0.startTime < $1.startTime }
+        } else {
+            baseSegments = sortedSegments
+        }
+
         let query = transcriptFilterText.trimmingCharacters(in: .whitespacesAndNewlines)
-        return sortedSegments.filter { seg in
+        return baseSegments.filter { seg in
             if let speaker = selectedSpeakerFilter, seg.speakerID != speaker {
                 return false
             }
@@ -89,6 +102,11 @@ struct TranscriptPaneView: View {
 
             Divider()
             filterAndSearchSection
+
+            if recordingParts.count >= 2 {
+                Divider()
+                recordingPartsNavigatorBar
+            }
 
             Divider()
             transcriptListSection
@@ -184,6 +202,14 @@ struct TranscriptPaneView: View {
                         icon: "text.bubble",
                         color: .blue
                     )
+                    if recordingParts.count >= 2 {
+                        AxisBadgePill(
+                            text: "\(recordingParts.count) 个录音分段",
+                            icon: "rectangle.split.3x1",
+                            color: .teal,
+                            prominent: true
+                        )
+                    }
                     if record.segments.contains(where: \.isStarred) {
                         AxisBadgePill(
                             text: "\(record.segments.filter(\.isStarred).count) 标星",
@@ -689,7 +715,7 @@ struct TranscriptPaneView: View {
                     .textFieldStyle(.plain)
                     .font(.caption)
                     .frame(minWidth: 60)
-                if !transcriptFilterText.isEmpty || selectedSpeakerFilter != nil || onlyStarred {
+                if !transcriptFilterText.isEmpty || selectedSpeakerFilter != nil || onlyStarred || selectedRecordingPartIndex != nil {
                     Text("\(filteredSegments.count)/\(record.segments.count)")
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(.secondary)
@@ -721,6 +747,104 @@ struct TranscriptPaneView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
+    }
+
+    private var recordingPartsNavigatorBar: some View {
+        HStack(spacing: 8) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    let isAllSelected = selectedRecordingPartIndex == nil
+                    Button {
+                        selectedRecordingPartIndex = nil
+                    } label: {
+                        Text("全部分段 (\(recordingParts.count))")
+                            .font(.caption.weight(isAllSelected ? .semibold : .medium))
+                            .lineLimit(1)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(
+                                Group {
+                                    if isAllSelected {
+                                        Capsule().fill(AxisTheme.brandGradient)
+                                    } else {
+                                        Capsule().fill(Color.secondary.opacity(0.10))
+                                    }
+                                }
+                            )
+                            .foregroundStyle(isAllSelected ? Color.white : .primary)
+                    }
+                    .buttonStyle(.plain)
+                    .fixedSize()
+
+                    ForEach(recordingParts) { part in
+                        let isSelected = selectedRecordingPartIndex == part.index
+                        Button {
+                            selectedRecordingPartIndex = part.index
+                            if let audioPath = record.audioFilePath {
+                                playback.seek(to: part.startTime, path: audioPath, autoPlay: false)
+                            }
+                        } label: {
+                            HStack(spacing: 5) {
+                                Text("分段 \(part.index) · \(part.formattedTimeRange)")
+                                    .font(.caption.weight(isSelected ? .semibold : .medium))
+                                    .monospacedDigit()
+                                    .lineLimit(1)
+
+                                Text("\(part.characterCount)字")
+                                    .font(.system(size: 10, weight: .semibold, design: .rounded))
+                                    .monospacedDigit()
+                                    .lineLimit(1)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(
+                                        isSelected ? Color.white.opacity(0.22) : Color.teal.opacity(0.12),
+                                        in: Capsule()
+                                    )
+                                    .foregroundStyle(isSelected ? Color.white : .teal)
+                            }
+                            .padding(.leading, 9)
+                            .padding(.trailing, 7)
+                            .padding(.vertical, 3.5)
+                            .background(
+                                Group {
+                                    if isSelected {
+                                        Capsule().fill(AxisTheme.brandGradient)
+                                    } else {
+                                        Capsule().fill(Color.teal.opacity(0.08))
+                                    }
+                                }
+                            )
+                            .overlay(
+                                Capsule()
+                                    .strokeBorder(
+                                        isSelected ? Color.clear : Color.teal.opacity(0.22),
+                                        lineWidth: 0.75
+                                    )
+                            )
+                            .foregroundStyle(isSelected ? Color.white : .primary)
+                        }
+                        .buttonStyle(.plain)
+                        .fixedSize()
+                        .help(record.audioFilePath != nil ? "切换到分段 \(part.index) 并定位到 \(part.formattedTimeRange)" : "切换到分段 \(part.index)")
+                    }
+                }
+                .padding(.vertical, 1)
+            }
+            .fixedSize(horizontal: false, vertical: true)
+
+            Button {
+                viewModel.splitSelectedMeetingIntoPartRecords()
+            } label: {
+                Label("拆分为独立会议", systemImage: "scissors")
+            }
+            .controlSize(.small)
+            .buttonStyle(.bordered)
+            .fixedSize()
+            .help("当前会议字数/时长较多，可将各录音分段一键拆分为侧边栏中独立的会议记录与分段音频")
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 7)
+        .background(Color.teal.opacity(0.035))
     }
 
     // MARK: - Transcript Timeline & In-Place Segment Cards
@@ -1071,6 +1195,7 @@ struct TranscriptPaneView: View {
         editingTitle = record.title
         notesDraft = record.userNotes
         if initial {
+            selectedRecordingPartIndex = nil
             selectedSpeakerFilter = nil
             onlyStarred = false
             transcriptFilterText = ""
