@@ -1,3 +1,4 @@
+import AppKit
 import MeetingAgentCore
 import SwiftUI
 
@@ -12,11 +13,35 @@ struct MinutesAgentPaneView: View {
         var id: String { rawValue }
     }
 
+    enum MinutesSectionFilter: String, CaseIterable, Identifiable {
+        case all = "全部看板"
+        case decisions = "核心决策"
+        case actions = "行动待办"
+        case topics = "议题与问题"
+
+        var id: String { rawValue }
+    }
+
+    private struct KeyPointEditTarget: Equatable {
+        let topicID: UUID
+        let index: Int
+    }
+
+    // Dashboard & Filter State
+    @State private var selectedSectionFilter: MinutesSectionFilter = .all
+    @State private var selectedOwnerFilter: String? = nil
+    @State private var isSummaryCopied: Bool = false
+
     // Structured Minutes Inline Editing State
     @State private var isEditingSummary: Bool = false
     @State private var summaryDraft: String = ""
+    @State private var isAddingTag: Bool = false
+    @State private var newTagDraft: String = ""
 
     @State private var hoveredDecisionID: UUID?
+    @State private var editingDecisionID: UUID?
+    @State private var editDecisionSummary: String = ""
+    @State private var editDecisionRationale: String = ""
     @State private var newDecisionSummary: String = ""
     @State private var newDecisionRationale: String = ""
 
@@ -29,6 +54,17 @@ struct MinutesAgentPaneView: View {
     @State private var newActionTitle: String = ""
     @State private var newActionOwner: String = "ME"
     @State private var newActionDue: String = ""
+
+    // Topics Interactive State
+    @State private var collapsedTopicIDs: Set<UUID> = []
+    @State private var hoveredTopicID: UUID?
+    @State private var editingTopicTitleID: UUID?
+    @State private var editTopicTitleDraft: String = ""
+    @State private var newTopicTitle: String = ""
+    @State private var hoveredKeyPoint: KeyPointEditTarget?
+    @State private var editingKeyPoint: KeyPointEditTarget?
+    @State private var editKeyPointDraft: String = ""
+    @State private var newKeyPointDrafts: [UUID: String] = [:]
 
     // Markdown Preview & Override State
     @State private var markdownMode: MarkdownPreviewMode = .formatted
@@ -180,41 +216,40 @@ struct MinutesAgentPaneView: View {
 
     // MARK: - Structured Minutes Tab
 
+    private var isGeneratingMinutesInProgress: Bool {
+        viewModel.isBusy && (
+            !viewModel.streamingMinutesPreview.isEmpty
+            || viewModel.statusMessage.contains("纪要")
+            || viewModel.statusMessage.contains("历史会议")
+            || viewModel.statusMessage.contains("分块")
+        )
+    }
+
     private var structuredMinutesView: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                if viewModel.isBusy && !viewModel.streamingMinutesPreview.isEmpty {
-                    AxisSectionCard(
-                        title: "离线大模型实时生成中...",
-                        subtitle: "正在流式提炼核心结论、决策与行动项",
-                        icon: "sparkles",
-                        accent: .purple
-                    ) {
-                        Text(viewModel.streamingMinutesPreview)
-                            .font(.system(.caption, design: .monospaced))
-                            .lineSpacing(3)
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(10)
-                            .background(
-                                Color(nsColor: .textBackgroundColor).opacity(0.8),
-                                in: RoundedRectangle(cornerRadius: AxisTheme.innerCornerRadius, style: .continuous)
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: AxisTheme.innerCornerRadius, style: .continuous)
-                                    .strokeBorder(Color.purple.opacity(0.18), lineWidth: 0.85)
-                            )
-                    }
+                if isGeneratingMinutesInProgress {
+                    streamingMinutesDashboard
                 } else if let minutes = record.minutes {
-                    summaryCard(minutes)
-                    decisionsCard(minutes)
-                    actionItemsCard(minutes)
+                    minutesOverviewGrid(minutes)
 
-                    if !minutes.topics.isEmpty {
+                    if selectedSectionFilter == .all {
+                        summaryCard(minutes)
+                    }
+
+                    if selectedSectionFilter == .all || selectedSectionFilter == .decisions {
+                        decisionsCard(minutes)
+                    }
+
+                    if selectedSectionFilter == .all || selectedSectionFilter == .actions {
+                        actionItemsCard(minutes)
+                    }
+
+                    if selectedSectionFilter == .all || selectedSectionFilter == .topics {
                         topicsCard(minutes)
                     }
 
-                    if !record.toolProposals.isEmpty {
+                    if !record.toolProposals.isEmpty && (selectedSectionFilter == .all || selectedSectionFilter == .actions) {
                         proposalsCard
                     }
                 } else {
@@ -236,51 +271,374 @@ struct MinutesAgentPaneView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    private func summaryCard(_ minutes: MeetingMinutes) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .center, spacing: 9) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .fill(AxisTheme.brandGradient)
-                        .frame(width: 26, height: 26)
-                    Image(systemName: "bolt.fill")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(.white)
+    private var streamingMinutesDashboard: some View {
+        let snapshot = MeetingPromptBuilder.inspectStreamingPreview(viewModel.streamingMinutesPreview)
+        let stageSubtitle: String = {
+            if snapshot.isThinking {
+                return "模型正在深度推理分析逐字稿..."
+            }
+            if viewModel.streamingMinutesPreview.isEmpty {
+                return viewModel.statusMessage.isEmpty ? "正在准备逐字稿与历史上下文..." : viewModel.statusMessage
+            }
+            return "正在结构化提炼核心决策、行动项与议题卡片..."
+        }()
+
+        return AxisSectionCard(
+            title: "AI 正在提炼结构化看板",
+            subtitle: stageSubtitle,
+            icon: "sparkles",
+            accent: .purple
+        ) {
+            HStack(spacing: 8) {
+                ProgressView()
+                    .controlSize(.small)
+                AxisBadgePill(
+                    text: snapshot.isThinking ? "深度思考" : "结构化提取",
+                    icon: snapshot.isThinking ? "brain.head.profile" : "bolt.fill",
+                    color: .purple,
+                    prominent: true
+                )
+            }
+        } content: {
+            VStack(alignment: .leading, spacing: 12) {
+                if let suggestedTitle = snapshot.suggestedTitle, !suggestedTitle.isEmpty {
+                    HStack(spacing: 6) {
+                        Image(systemName: "text.badge.star")
+                            .font(.caption)
+                            .foregroundStyle(.purple)
+                        Text("拟定主题：\(suggestedTitle)")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(2)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.purple.opacity(0.08), in: RoundedRectangle(cornerRadius: AxisTheme.innerCornerRadius, style: .continuous))
                 }
 
-                Text("一句话结论")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.primary)
-
-                Spacer(minLength: 6)
-
-                if !minutes.modelUsed.isEmpty {
-                    AxisBadgePill(
-                        text: minutes.modelUsed,
-                        icon: "cpu",
-                        color: .purple
+                LazyVGrid(
+                    columns: [GridItem(.adaptive(minimum: 110), spacing: 8)],
+                    spacing: 8
+                ) {
+                    streamingCountCard(
+                        title: "核心决策",
+                        count: snapshot.decisionsCount,
+                        icon: "checkmark.seal.fill",
+                        color: .green
+                    )
+                    streamingCountCard(
+                        title: "行动项",
+                        count: snapshot.actionItemsCount,
+                        icon: "checklist",
+                        color: .blue
+                    )
+                    streamingCountCard(
+                        title: "议题卡片",
+                        count: snapshot.topicsCount,
+                        icon: "list.bullet.rectangle.portrait",
+                        color: .indigo
                     )
                 }
 
-                Button {
-                    if isEditingSummary {
-                        isEditingSummary = false
-                    } else {
-                        summaryDraft = minutes.oneLineSummary
-                        isEditingSummary = true
+                if let partialSummary = snapshot.partialSummary, !partialSummary.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "bolt.fill")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(Color.accentColor)
+                            Text("实时结论预览")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(Color.accentColor)
+                        }
+                        Text(partialSummary)
+                            .font(.callout.weight(.medium))
+                            .lineSpacing(3)
+                            .foregroundStyle(.primary)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                } label: {
-                    Image(systemName: "pencil")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(isEditingSummary ? Color.accentColor : .secondary)
-                        .frame(width: 24, height: 24)
-                        .background(
-                            isEditingSummary ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.05),
-                            in: Circle()
-                        )
+                    .padding(11)
+                    .background(
+                        ZStack {
+                            RoundedRectangle(cornerRadius: AxisTheme.innerCornerRadius, style: .continuous)
+                                .fill(Color(nsColor: .textBackgroundColor).opacity(0.9))
+                            RoundedRectangle(cornerRadius: AxisTheme.innerCornerRadius, style: .continuous)
+                                .fill(AxisTheme.subtleHeroGradient)
+                        }
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: AxisTheme.innerCornerRadius, style: .continuous)
+                            .strokeBorder(Color.accentColor.opacity(0.24), lineWidth: 0.9)
+                    )
+                } else {
+                    HStack(spacing: 8) {
+                        Image(systemName: snapshot.isThinking ? "sparkles" : "waveform.path.ecg")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Text(snapshot.isThinking ? "正在梳理逐字稿重点与决策逻辑，即将实时呈现结构化卡片..." : "正在解析核心结论与可执行待办...")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(
+                        Color(nsColor: .textBackgroundColor).opacity(0.55),
+                        in: RoundedRectangle(cornerRadius: AxisTheme.innerCornerRadius, style: .continuous)
+                    )
                 }
-                .buttonStyle(.plain)
-                .help("原地编辑一句话结论")
+
+                DisclosureGroup("查看模型实时流输出") {
+                    Group {
+                        if viewModel.streamingMinutesPreview.isEmpty {
+                            Text("等待模型返回首个流式片段...")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(10)
+                        } else {
+                            ScrollView {
+                                Text(viewModel.streamingMinutesPreview)
+                                    .font(.system(.caption, design: .monospaced))
+                                    .lineSpacing(3)
+                                    .textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(10)
+                            }
+                            .frame(maxHeight: 160)
+                        }
+                    }
+                    .background(
+                        Color(nsColor: .textBackgroundColor).opacity(0.85),
+                        in: RoundedRectangle(cornerRadius: AxisTheme.innerCornerRadius, style: .continuous)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: AxisTheme.innerCornerRadius, style: .continuous)
+                            .strokeBorder(Color.purple.opacity(0.16), lineWidth: 0.8)
+                    )
+                    .padding(.top, 6)
+                }
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func streamingCountCard(title: String, count: Int, icon: String, color: Color) -> some View {
+        HStack(spacing: 8) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(color.opacity(0.14))
+                    .frame(width: 26, height: 26)
+                Image(systemName: icon)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(color)
+            }
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text("\(count)")
+                    .font(.system(.subheadline, design: .rounded).weight(.bold))
+                    .monospacedDigit()
+                    .foregroundStyle(.primary)
+                Text(title)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(
+            color.opacity(0.06),
+            in: RoundedRectangle(cornerRadius: AxisTheme.innerCornerRadius, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: AxisTheme.innerCornerRadius, style: .continuous)
+                .strokeBorder(color.opacity(0.18), lineWidth: 0.85)
+        )
+    }
+
+    private func minutesOverviewGrid(_ minutes: MeetingMinutes) -> some View {
+        let totalCards = minutes.decisions.count + minutes.actionItems.count + minutes.topics.count
+        let completedActions = minutes.actionItems.filter(\.isCompleted).count
+        let openQuestionsCount = minutes.topics.reduce(0) { $0 + $1.openQuestions.count }
+        let actionProgress = minutes.actionItems.isEmpty
+            ? 0.0
+            : Double(completedActions) / Double(minutes.actionItems.count)
+
+        return LazyVGrid(
+            columns: [GridItem(.adaptive(minimum: 125), spacing: 8)],
+            spacing: 8
+        ) {
+            kpiCard(
+                filter: .all,
+                title: "全部概览",
+                metric: "\(totalCards) 张卡片",
+                subtitle: "完整会议看板",
+                icon: "square.grid.2x2.fill",
+                accent: Color.accentColor,
+                useBrandGradient: true,
+                progress: nil
+            )
+
+            kpiCard(
+                filter: .decisions,
+                title: "核心决策",
+                metric: "\(minutes.decisions.count) 项拍板",
+                subtitle: minutes.decisions.isEmpty ? "待补充决策" : "已锁定结论",
+                icon: "checkmark.seal.fill",
+                accent: .green,
+                useBrandGradient: false,
+                progress: nil
+            )
+
+            kpiCard(
+                filter: .actions,
+                title: "行动待办",
+                metric: "\(completedActions)/\(minutes.actionItems.count) 已完成",
+                subtitle: minutes.actionItems.isEmpty ? "暂无待办" : "完成率 \(Int((actionProgress * 100).rounded()))%",
+                icon: "checklist",
+                accent: .blue,
+                useBrandGradient: false,
+                progress: minutes.actionItems.isEmpty ? nil : actionProgress
+            )
+
+            kpiCard(
+                filter: .topics,
+                title: "议题与待确认",
+                metric: "\(minutes.topics.count) 议题 · \(openQuestionsCount) 待确认",
+                subtitle: openQuestionsCount > 0 ? "含待跟进问题" : "议题结构拆解",
+                icon: "list.bullet.rectangle.portrait",
+                accent: openQuestionsCount > 0 ? .orange : .indigo,
+                useBrandGradient: false,
+                progress: nil
+            )
+        }
+    }
+
+    private func kpiCard(
+        filter: MinutesSectionFilter,
+        title: String,
+        metric: String,
+        subtitle: String,
+        icon: String,
+        accent: Color,
+        useBrandGradient: Bool,
+        progress: Double?
+    ) -> some View {
+        let isSelected = selectedSectionFilter == filter
+
+        return Button {
+            withAnimation(.easeInOut(duration: 0.16)) {
+                if filter == .all {
+                    selectedSectionFilter = .all
+                } else {
+                    selectedSectionFilter = (selectedSectionFilter == filter) ? .all : filter
+                }
+            }
+        } label: {
+            VStack(alignment: .leading, spacing: 7) {
+                HStack(spacing: 7) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(useBrandGradient ? AnyShapeStyle(AxisTheme.brandGradient) : AnyShapeStyle(accent.opacity(0.16)))
+                            .frame(width: 24, height: 24)
+                        Image(systemName: icon)
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(useBrandGradient ? Color.white : accent)
+                    }
+
+                    Text(title)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+
+                    Spacer(minLength: 0)
+
+                    if isSelected {
+                        Circle()
+                            .fill(accent)
+                            .frame(width: 6, height: 6)
+                    }
+                }
+
+                Text(metric)
+                    .font(.system(.callout, design: .rounded).weight(.bold))
+                    .monospacedDigit()
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+
+                if let progress {
+                    GeometryReader { geo in
+                        ZStack(alignment: .leading) {
+                            Capsule()
+                                .fill(accent.opacity(0.15))
+                            Capsule()
+                                .fill(accent)
+                                .frame(width: max(0, geo.size.width * min(1, max(0, progress))))
+                        }
+                    }
+                    .frame(height: 5)
+                } else {
+                    Text(subtitle)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, minHeight: 74, alignment: .topLeading)
+            .background(
+                RoundedRectangle(cornerRadius: AxisTheme.cardCornerRadius, style: .continuous)
+                    .fill(
+                        isSelected
+                            ? accent.opacity(0.08)
+                            : Color(nsColor: .controlBackgroundColor)
+                    )
+                    .shadow(color: (isSelected ? accent : .black).opacity(isSelected ? 0.08 : 0.03), radius: 5, x: 0, y: 2)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: AxisTheme.cardCornerRadius, style: .continuous)
+                    .strokeBorder(
+                        isSelected ? accent.opacity(0.55) : Color.primary.opacity(0.08),
+                        lineWidth: isSelected ? 1.4 : 1
+                    )
+            )
+        }
+        .buttonStyle(.plain)
+        .help(filter == .all ? "显示全部看板模块" : "点击聚焦「\(title)」，再次点击恢复全部")
+    }
+
+    private func summaryCard(_ minutes: MeetingMinutes) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .center, spacing: 8) {
+                    summaryCardHeaderTitle
+                    Spacer(minLength: 6)
+                    summaryCardHeaderActions(minutes, compact: false)
+                }
+
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(alignment: .center, spacing: 8) {
+                        summaryCardHeaderTitle
+                        Spacer(minLength: 4)
+                        if !minutes.modelUsed.isEmpty {
+                            AxisBadgePill(
+                                text: minutes.modelUsed,
+                                icon: "cpu",
+                                color: .purple
+                            )
+                        }
+                    }
+                    HStack(spacing: 6) {
+                        Spacer(minLength: 0)
+                        summaryCardActionButtons(minutes, compact: true)
+                    }
+                }
             }
 
             if isEditingSummary {
@@ -317,6 +675,165 @@ struct MinutesAgentPaneView: View {
                         isEditingSummary = true
                     }
             }
+
+            Divider()
+                .opacity(0.45)
+
+            // 可视化交互标签芯片栏
+            HStack(alignment: .center, spacing: 6) {
+                Image(systemName: "tag.fill")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(minutes.tags, id: \.self) { tag in
+                            HStack(spacing: 4) {
+                                Text("#\(tag)")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+
+                                Button {
+                                    viewModel.removeMinutesTag(tag)
+                                } label: {
+                                    Image(systemName: "xmark")
+                                        .font(.system(size: 8.5, weight: .bold))
+                                        .foregroundStyle(.secondary)
+                                        .frame(width: 14, height: 14)
+                                        .background(Color.primary.opacity(0.06), in: Circle())
+                                }
+                                .buttonStyle(.plain)
+                                .help("移除标签 #\(tag)")
+                            }
+                            .padding(.leading, 8)
+                            .padding(.trailing, 5)
+                            .padding(.vertical, 3.5)
+                            .background(Color(nsColor: .textBackgroundColor).opacity(0.8), in: Capsule())
+                            .overlay(
+                                Capsule()
+                                    .strokeBorder(Color.primary.opacity(0.11), lineWidth: 0.75)
+                            )
+                        }
+
+                        if isAddingTag {
+                            HStack(spacing: 4) {
+                                Text("#")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(Color.accentColor)
+                                TextField("输入标签", text: $newTagDraft)
+                                    .textFieldStyle(.plain)
+                                    .font(.caption)
+                                    .frame(width: 72)
+                                    .onSubmit {
+                                        submitNewTag()
+                                    }
+                                Button {
+                                    isAddingTag = false
+                                    newTagDraft = ""
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3.5)
+                            .background(Color(nsColor: .textBackgroundColor), in: Capsule())
+                            .overlay(
+                                Capsule()
+                                    .strokeBorder(Color.accentColor.opacity(0.45), lineWidth: 0.9)
+                            )
+                        } else {
+                            Button {
+                                newTagDraft = ""
+                                isAddingTag = true
+                            } label: {
+                                HStack(spacing: 3) {
+                                    Image(systemName: "plus")
+                                        .font(.system(size: 9.5, weight: .bold))
+                                    Text("标签")
+                                        .font(.caption.weight(.medium))
+                                }
+                                .foregroundStyle(Color.accentColor)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3.5)
+                                .background(Color.accentColor.opacity(0.09), in: Capsule())
+                                .overlay(
+                                    Capsule()
+                                        .strokeBorder(
+                                            Color.accentColor.opacity(0.28),
+                                            style: StrokeStyle(lineWidth: 0.8, dash: [3, 2])
+                                        )
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            .help("新增会议标签")
+                        }
+                    }
+                    .padding(.vertical, 1)
+                }
+                .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if !minutes.relatedMeetingTitles.isEmpty {
+                HStack(alignment: .center, spacing: 6) {
+                    Label("关联历史会议", systemImage: "link")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .fixedSize()
+
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(minutes.relatedMeetingTitles, id: \.self) { relatedTitle in
+                                let matched = viewModel.meetings.first {
+                                    $0.id != record.id && $0.title == relatedTitle
+                                } ?? viewModel.meetings.first {
+                                    $0.id != record.id && $0.title.localizedCaseInsensitiveContains(relatedTitle)
+                                }
+
+                                Button {
+                                    if let matched {
+                                        viewModel.selectedMeetingID = matched.id
+                                    }
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: "doc.text")
+                                            .font(.system(size: 9.5))
+                                        Text(relatedTitle)
+                                            .font(.caption2.weight(.medium))
+                                            .lineLimit(1)
+                                        if matched != nil {
+                                            Image(systemName: "arrow.up.right")
+                                                .font(.system(size: 8.5, weight: .bold))
+                                        }
+                                    }
+                                    .foregroundStyle(matched != nil ? Color.accentColor : .secondary)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3.5)
+                                    .background(
+                                        matched != nil ? Color.accentColor.opacity(0.09) : Color.primary.opacity(0.05),
+                                        in: Capsule()
+                                    )
+                                    .overlay(
+                                        Capsule()
+                                            .strokeBorder(
+                                                matched != nil ? Color.accentColor.opacity(0.24) : Color.primary.opacity(0.10),
+                                                lineWidth: 0.75
+                                            )
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(matched == nil)
+                                .help(matched != nil ? "跳转到关联会议《\(relatedTitle)》" : "当前列表中暂无同名会议记录")
+                            }
+                        }
+                        .padding(.vertical, 1)
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+            }
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .topLeading)
@@ -335,6 +852,108 @@ struct MinutesAgentPaneView: View {
         )
     }
 
+    private var summaryCardHeaderTitle: some View {
+        HStack(spacing: 9) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(AxisTheme.brandGradient)
+                    .frame(width: 26, height: 26)
+                Image(systemName: "bolt.fill")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.white)
+            }
+
+            Text("一句话结论")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.primary)
+        }
+    }
+
+    @ViewBuilder
+    private func summaryCardHeaderActions(_ minutes: MeetingMinutes, compact: Bool) -> some View {
+        HStack(spacing: 6) {
+            if !minutes.modelUsed.isEmpty {
+                AxisBadgePill(
+                    text: minutes.modelUsed,
+                    icon: "cpu",
+                    color: .purple
+                )
+            }
+            summaryCardActionButtons(minutes, compact: compact)
+        }
+    }
+
+    @ViewBuilder
+    private func summaryCardActionButtons(_ minutes: MeetingMinutes, compact: Bool) -> some View {
+        Menu {
+            ForEach(MarkdownTemplateStyle.allCases) { style in
+                Button {
+                    viewModel.setMarkdownTemplate(style)
+                    viewModel.triggerGenerateMinutes()
+                } label: {
+                    HStack {
+                        Text(style.displayName)
+                        if viewModel.settings.markdownTemplate == style {
+                            Image(systemName: "checkmark")
+                        }
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "arrow.triangle.2.circlepath")
+                    .font(.system(size: 10.5, weight: .semibold))
+                Text(compact ? "换风格" : "切换风格重生成")
+                    .font(.caption2.weight(.medium))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(Color.primary.opacity(0.055), in: Capsule())
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .disabled(viewModel.isBusy || record.segments.isEmpty)
+        .help("切换纪要模板风格并立即重新生成")
+
+        Button {
+            copySummaryToClipboard(minutes.oneLineSummary)
+        } label: {
+            Image(systemName: isSummaryCopied ? "checkmark" : "doc.on.doc")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(isSummaryCopied ? Color.green : .secondary)
+                .frame(width: 24, height: 24)
+                .background(
+                    isSummaryCopied ? Color.green.opacity(0.14) : Color.primary.opacity(0.05),
+                    in: Circle()
+                )
+        }
+        .buttonStyle(.plain)
+        .disabled(minutes.oneLineSummary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        .help("复制核心结论")
+
+        Button {
+            if isEditingSummary {
+                isEditingSummary = false
+            } else {
+                summaryDraft = minutes.oneLineSummary
+                isEditingSummary = true
+            }
+        } label: {
+            Image(systemName: "pencil")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(isEditingSummary ? Color.accentColor : .secondary)
+                .frame(width: 24, height: 24)
+                .background(
+                    isEditingSummary ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.05),
+                    in: Circle()
+                )
+        }
+        .buttonStyle(.plain)
+        .help("原地编辑一句话结论")
+    }
+
     private func decisionsCard(_ minutes: MeetingMinutes) -> some View {
         AxisSectionCard(
             title: "核心决策",
@@ -349,74 +968,7 @@ struct MinutesAgentPaneView: View {
                         .foregroundStyle(.secondary)
                 } else {
                     ForEach(minutes.decisions) { decision in
-                        HStack(alignment: .top, spacing: 9) {
-                            ZStack {
-                                Circle()
-                                    .fill(Color.green.opacity(0.14))
-                                    .frame(width: 22, height: 22)
-                                Image(systemName: "checkmark.seal.fill")
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .foregroundStyle(.green)
-                            }
-                            .padding(.top, 1)
-
-                            VStack(alignment: .leading, spacing: 5) {
-                                Text(decision.summary)
-                                    .font(.body)
-                                    .lineSpacing(2)
-                                    .textSelection(.enabled)
-
-                                if let rationale = decision.rationale, !rationale.isEmpty {
-                                    HStack(alignment: .top, spacing: 7) {
-                                        RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                                            .fill(Color.green.opacity(0.55))
-                                            .frame(width: 2.5)
-                                        Text("依据：\(rationale)")
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                            .textSelection(.enabled)
-                                    }
-                                    .padding(.vertical, 4)
-                                    .padding(.horizontal, 8)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .background(
-                                        Color.green.opacity(0.055),
-                                        in: RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    )
-                                }
-                            }
-
-                            Spacer(minLength: 4)
-
-                            if hoveredDecisionID == decision.id {
-                                Button {
-                                    viewModel.deleteDecision(decisionID: decision.id)
-                                } label: {
-                                    Image(systemName: "trash")
-                                        .font(.caption)
-                                        .foregroundStyle(.red.opacity(0.85))
-                                        .frame(width: 22, height: 22)
-                                        .background(Color.red.opacity(0.08), in: Circle())
-                                }
-                                .buttonStyle(.plain)
-                                .help("删除该条决策")
-                            }
-                        }
-                        .padding(.vertical, 5)
-                        .padding(.horizontal, 7)
-                        .background(
-                            hoveredDecisionID == decision.id
-                                ? Color.primary.opacity(0.04)
-                                : Color.clear,
-                            in: RoundedRectangle(cornerRadius: AxisTheme.innerCornerRadius, style: .continuous)
-                        )
-                        .onHover { hovering in
-                            if hovering {
-                                hoveredDecisionID = decision.id
-                            } else if hoveredDecisionID == decision.id {
-                                hoveredDecisionID = nil
-                            }
-                        }
+                        decisionRow(decision)
                     }
                 }
 
@@ -479,21 +1031,254 @@ struct MinutesAgentPaneView: View {
         }
     }
 
+    private func decisionRow(_ decision: DecisionItem) -> some View {
+        let isEditing = editingDecisionID == decision.id
+        let isHovered = hoveredDecisionID == decision.id
+
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .top, spacing: 9) {
+                ZStack {
+                    Circle()
+                        .fill(Color.green.opacity(0.14))
+                        .frame(width: 22, height: 22)
+                    Image(systemName: "checkmark.seal.fill")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.green)
+                }
+                .padding(.top, 1)
+
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(decision.summary)
+                        .font(.body)
+                        .lineSpacing(2)
+                        .textSelection(.enabled)
+
+                    if let rationale = decision.rationale, !rationale.isEmpty {
+                        HStack(alignment: .top, spacing: 7) {
+                            RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                                .fill(Color.green.opacity(0.55))
+                                .frame(width: 2.5)
+                            Text("依据：\(rationale)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                        }
+                        .padding(.vertical, 4)
+                        .padding(.horizontal, 8)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(
+                            Color.green.opacity(0.055),
+                            in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        )
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    beginEditingDecision(decision)
+                }
+                .help("点击原地编辑决策内容与依据")
+
+                HStack(spacing: 5) {
+                    if isHovered || isEditing {
+                        Button {
+                            viewModel.promoteDecisionToActionItem(decision)
+                        } label: {
+                            Label("转为待办", systemImage: "arrow.right.circle")
+                                .font(.system(size: 11, weight: .medium))
+                                .lineLimit(1)
+                                .foregroundStyle(.blue)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(Color.blue.opacity(0.10), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .fixedSize()
+                        .help("将该条决策一键转为行动待办")
+
+                        Button {
+                            if isEditing {
+                                editingDecisionID = nil
+                            } else {
+                                beginEditingDecision(decision)
+                            }
+                        } label: {
+                            Image(systemName: "pencil")
+                                .font(.caption)
+                                .foregroundStyle(isEditing ? Color.accentColor : .secondary)
+                                .frame(width: 22, height: 22)
+                                .background(
+                                    isEditing ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.05),
+                                    in: Circle()
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .help("修改该条决策")
+
+                        Button {
+                            if editingDecisionID == decision.id {
+                                editingDecisionID = nil
+                            }
+                            viewModel.deleteDecision(decisionID: decision.id)
+                        } label: {
+                            Image(systemName: "trash")
+                                .font(.caption)
+                                .foregroundStyle(.red.opacity(0.85))
+                                .frame(width: 22, height: 22)
+                                .background(Color.red.opacity(0.08), in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .help("删除该条决策")
+                    }
+                }
+            }
+
+            if isEditing {
+                VStack(alignment: .leading, spacing: 6) {
+                    TextField("决策结论", text: $editDecisionSummary, axis: .vertical)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.callout)
+                        .lineLimit(1...4)
+                        .onSubmit { commitDecisionEdit(decision) }
+
+                    TextField("决策依据（可选）", text: $editDecisionRationale, axis: .vertical)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.caption)
+                        .lineLimit(1...3)
+                        .onSubmit { commitDecisionEdit(decision) }
+
+                    HStack(spacing: 6) {
+                        Spacer()
+                        Button("取消") {
+                            editingDecisionID = nil
+                        }
+                        .controlSize(.mini)
+
+                        Button("保存") {
+                            commitDecisionEdit(decision)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.mini)
+                        .disabled(editDecisionSummary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                }
+                .padding(9)
+                .background(
+                    Color(nsColor: .textBackgroundColor).opacity(0.8),
+                    in: RoundedRectangle(cornerRadius: AxisTheme.innerCornerRadius, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: AxisTheme.innerCornerRadius, style: .continuous)
+                        .strokeBorder(Color.green.opacity(0.28), lineWidth: 0.85)
+                )
+            }
+        }
+        .padding(.vertical, 5)
+        .padding(.horizontal, 7)
+        .background(
+            (isHovered || isEditing) ? Color.primary.opacity(0.04) : Color.clear,
+            in: RoundedRectangle(cornerRadius: AxisTheme.innerCornerRadius, style: .continuous)
+        )
+        .onHover { hovering in
+            if hovering {
+                hoveredDecisionID = decision.id
+            } else if hoveredDecisionID == decision.id {
+                hoveredDecisionID = nil
+            }
+        }
+    }
+
     private func actionItemsCard(_ minutes: MeetingMinutes) -> some View {
-        AxisSectionCard(
+        let totalCount = minutes.actionItems.count
+        let completedCount = minutes.actionItems.filter(\.isCompleted).count
+        let completionRatio = totalCount > 0 ? Double(completedCount) / Double(totalCount) : 0
+        let completionPercent = Int((completionRatio * 100).rounded())
+        let ownerNames = uniqueResolvedOwners(from: minutes.actionItems)
+        let activeOwnerFilter = ownerNames.contains(selectedOwnerFilter ?? "") ? selectedOwnerFilter : nil
+        let displayedItems = minutes.actionItems.filter { item in
+            guard let activeOwnerFilter else { return true }
+            return record.resolvedSpeakerName(for: item.owner) == activeOwnerFilter
+        }
+
+        return AxisSectionCard(
             title: "行动项 Action Items",
             icon: "checklist",
             accent: .blue,
             countBadge: minutes.actionItems.count
         ) {
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 10) {
                 if minutes.actionItems.isEmpty {
                     Text("暂无行动项，可在下方新增待办事项与负责人。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 } else {
-                    ForEach(minutes.actionItems) { item in
-                        actionItemRow(item)
+                    // 可视化完成度进度条 + 负责人筛选胶囊栏
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 8) {
+                            GeometryReader { geo in
+                                ZStack(alignment: .leading) {
+                                    Capsule()
+                                        .fill(Color.blue.opacity(0.12))
+                                    Capsule()
+                                        .fill(completedCount == totalCount ? Color.green : Color.blue)
+                                        .frame(width: max(0, geo.size.width * min(1, max(0, completionRatio))))
+                                }
+                            }
+                            .frame(height: 6)
+
+                            Text("\(completedCount)/\(totalCount) · \(completionPercent)%")
+                                .font(.system(.caption2, design: .rounded).weight(.semibold))
+                                .monospacedDigit()
+                                .foregroundStyle(completedCount == totalCount ? .green : .secondary)
+                                .fixedSize()
+                        }
+
+                        if !ownerNames.isEmpty {
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 6) {
+                                    ownerFilterCapsule(title: "全部", isSelected: activeOwnerFilter == nil) {
+                                        selectedOwnerFilter = nil
+                                    }
+
+                                    ForEach(ownerNames, id: \.self) { owner in
+                                        ownerFilterCapsule(
+                                            title: "@\(owner)",
+                                            isSelected: activeOwnerFilter == owner
+                                        ) {
+                                            selectedOwnerFilter = (activeOwnerFilter == owner) ? nil : owner
+                                        }
+                                    }
+                                }
+                                .padding(.vertical, 1)
+                            }
+                            .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .padding(9)
+                    .background(
+                        Color.blue.opacity(0.045),
+                        in: RoundedRectangle(cornerRadius: AxisTheme.innerCornerRadius, style: .continuous)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: AxisTheme.innerCornerRadius, style: .continuous)
+                            .strokeBorder(Color.blue.opacity(0.14), lineWidth: 0.75)
+                    )
+
+                    if displayedItems.isEmpty {
+                        HStack(spacing: 8) {
+                            Text("当前负责人筛选下暂无待办项")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Button("显示全部") {
+                                selectedOwnerFilter = nil
+                            }
+                            .controlSize(.mini)
+                        }
+                        .padding(.vertical, 4)
+                    } else {
+                        ForEach(displayedItems) { item in
+                            actionItemRow(item)
+                        }
                     }
                 }
 
@@ -569,6 +1354,30 @@ struct MinutesAgentPaneView: View {
         }
     }
 
+    private func ownerFilterCapsule(title: String, isSelected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.caption2.weight(isSelected ? .semibold : .medium))
+                .lineLimit(1)
+                .foregroundStyle(isSelected ? Color.white : Color.primary)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 3.5)
+                .background(
+                    isSelected ? Color.blue : Color(nsColor: .textBackgroundColor).opacity(0.85),
+                    in: Capsule()
+                )
+                .overlay(
+                    Capsule()
+                        .strokeBorder(
+                            isSelected ? Color.blue : Color.primary.opacity(0.12),
+                            lineWidth: 0.75
+                        )
+                )
+        }
+        .buttonStyle(.plain)
+        .fixedSize()
+    }
+
     private func actionItemRow(_ item: ActionItem) -> some View {
         let isEditing = editingActionItemID == item.id
         let isHovered = hoveredActionItemID == item.id
@@ -618,6 +1427,34 @@ struct MinutesAgentPaneView: View {
                 .help("点击展开原地编辑该行动项")
 
                 HStack(spacing: 5) {
+                    if item.exportedToReminders {
+                        AxisBadgePill(
+                            text: "已入提醒",
+                            icon: "bell.fill",
+                            color: .green,
+                            prominent: true
+                        )
+                    } else {
+                        Button {
+                            Task { await viewModel.syncSingleActionItemToReminders(item) }
+                        } label: {
+                            Label("提醒", systemImage: "bell.badge")
+                                .font(.system(size: 11, weight: .medium))
+                                .lineLimit(1)
+                                .foregroundStyle(.blue)
+                                .padding(.horizontal, 7.5)
+                                .padding(.vertical, 3)
+                                .background(Color.blue.opacity(0.09), in: Capsule())
+                                .overlay(
+                                    Capsule()
+                                        .strokeBorder(Color.blue.opacity(0.22), lineWidth: 0.75)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .fixedSize()
+                        .help("一键写入 macOS 系统「提醒事项」")
+                    }
+
                     if isHovered || isEditing {
                         Button {
                             if isEditing {
@@ -767,79 +1604,395 @@ struct MinutesAgentPaneView: View {
 
     private func topicsCard(_ minutes: MeetingMinutes) -> some View {
         AxisSectionCard(
-            title: "议题拆解",
+            title: "议题与待确认看板",
             icon: "list.bullet.rectangle.portrait",
             accent: .indigo,
             countBadge: minutes.topics.count
         ) {
-            VStack(alignment: .leading, spacing: 14) {
-                ForEach(Array(minutes.topics.enumerated()), id: \.element.id) { idx, topic in
-                    VStack(alignment: .leading, spacing: 7) {
-                        HStack(alignment: .center, spacing: 8) {
-                            ZStack {
-                                Circle()
-                                    .fill(Color.indigo.opacity(0.14))
-                                    .frame(width: 22, height: 22)
-                                    .overlay(
-                                        Circle()
-                                            .strokeBorder(Color.indigo.opacity(0.28), lineWidth: 0.75)
-                                    )
-                                Text("\(idx + 1)")
-                                    .font(.system(size: 11, weight: .bold, design: .rounded))
-                                    .foregroundStyle(.indigo)
-                            }
-
-                            Text(topic.title)
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(.primary)
-                        }
-
-                        ForEach(topic.keyPoints, id: \.self) { point in
-                            HStack(alignment: .firstTextBaseline, spacing: 7) {
-                                Circle()
-                                    .fill(Color.indigo.opacity(0.45))
-                                    .frame(width: 4.5, height: 4.5)
-                                    .offset(y: -2)
-                                Text(point)
-                                    .font(.body)
-                                    .lineSpacing(2)
-                                    .textSelection(.enabled)
-                            }
-                            .padding(.leading, 30)
-                        }
-
-                        ForEach(topic.openQuestions, id: \.self) { q in
-                            HStack(alignment: .top, spacing: 6) {
-                                Image(systemName: "questionmark.circle.fill")
-                                    .font(.caption)
-                                    .foregroundStyle(.orange)
-                                    .padding(.top, 2)
-                                Text("待确认：\(q)")
-                                    .font(.callout)
-                                    .foregroundStyle(Color.orange)
-                                    .textSelection(.enabled)
-                            }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(
-                                Color.orange.opacity(0.09),
-                                in: RoundedRectangle(cornerRadius: AxisTheme.innerCornerRadius, style: .continuous)
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: AxisTheme.innerCornerRadius, style: .continuous)
-                                    .strokeBorder(Color.orange.opacity(0.22), lineWidth: 0.75)
-                            )
-                            .padding(.leading, 30)
-                        }
+            VStack(alignment: .leading, spacing: 10) {
+                if minutes.topics.isEmpty {
+                    Text("暂无议题卡片，可在下方直接新增讨论议题。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(Array(minutes.topics.enumerated()), id: \.element.id) { idx, topic in
+                        topicSubCard(index: idx, topic: topic)
                     }
+                }
 
-                    if idx < minutes.topics.count - 1 {
-                        Divider()
+                Divider()
+                    .padding(.vertical, 2)
+
+                HStack(spacing: 6) {
+                    Image(systemName: "plus.circle")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    TextField("新增议题卡片标题...", text: $newTopicTitle)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.caption)
+                        .onSubmit { submitNewTopicSection() }
+                    Button("+ 新增议题卡片") {
+                        submitNewTopicSection()
                     }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .fixedSize()
+                    .disabled(newTopicTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func topicSubCard(index: Int, topic: TopicSection) -> some View {
+        let isCollapsed = collapsedTopicIDs.contains(topic.id)
+        let isEditingTitle = editingTopicTitleID == topic.id
+        let isHovered = hoveredTopicID == topic.id
+
+        return VStack(alignment: .leading, spacing: 8) {
+            // 议题标题栏（支持点击折叠/展开、改标题、删除）
+            HStack(alignment: .center, spacing: 8) {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        if isCollapsed {
+                            collapsedTopicIDs.remove(topic.id)
+                        } else {
+                            collapsedTopicIDs.insert(topic.id)
+                        }
+                    }
+                } label: {
+                    Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 16, height: 16)
+                }
+                .buttonStyle(.plain)
+
+                ZStack {
+                    Circle()
+                        .fill(Color.indigo.opacity(0.14))
+                        .frame(width: 22, height: 22)
+                        .overlay(
+                            Circle()
+                                .strokeBorder(Color.indigo.opacity(0.28), lineWidth: 0.75)
+                        )
+                    Text("\(index + 1)")
+                        .font(.system(size: 11, weight: .bold, design: .rounded))
+                        .foregroundStyle(.indigo)
+                }
+
+                if isEditingTitle {
+                    TextField("议题标题", text: $editTopicTitleDraft)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.subheadline.weight(.semibold))
+                        .onSubmit { commitTopicTitleEdit(topic) }
+
+                    Button("保存") {
+                        commitTopicTitleEdit(topic)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.mini)
+                    .fixedSize()
+
+                    Button("取消") {
+                        editingTopicTitleID = nil
+                    }
+                    .controlSize(.mini)
+                    .fixedSize()
+                } else {
+                    HStack(spacing: 6) {
+                        Text(topic.title)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+
+                        Spacer(minLength: 4)
+
+                        if !topic.keyPoints.isEmpty {
+                            AxisBadgePill(
+                                text: "\(topic.keyPoints.count) 要点",
+                                color: .indigo
+                            )
+                        }
+                        if !topic.openQuestions.isEmpty {
+                            AxisBadgePill(
+                                text: "\(topic.openQuestions.count) 待确认",
+                                icon: "questionmark.circle.fill",
+                                color: .orange,
+                                prominent: true
+                            )
+                        }
+                    }
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            if isCollapsed {
+                                collapsedTopicIDs.remove(topic.id)
+                            } else {
+                                collapsedTopicIDs.insert(topic.id)
+                            }
+                        }
+                    }
+
+                    if isHovered {
+                        Button {
+                            editingTopicTitleID = topic.id
+                            editTopicTitleDraft = topic.title
+                        } label: {
+                            Image(systemName: "pencil")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .frame(width: 22, height: 22)
+                                .background(Color.primary.opacity(0.05), in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .help("修改议题标题")
+
+                        Button {
+                            deleteTopic(topic.id)
+                        } label: {
+                            Image(systemName: "trash")
+                                .font(.caption)
+                                .foregroundStyle(.red.opacity(0.85))
+                                .frame(width: 22, height: 22)
+                                .background(Color.red.opacity(0.08), in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .help("删除该议题卡片")
+                    }
+                }
+            }
+
+            if !isCollapsed {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(Array(topic.keyPoints.enumerated()), id: \.offset) { pIdx, point in
+                        topicKeyPointRow(topicID: topic.id, index: pIdx, point: point)
+                    }
+
+                    // 轻量 + 补充要点输入框
+                    HStack(spacing: 6) {
+                        Image(systemName: "plus.circle")
+                            .font(.caption2)
+                            .foregroundStyle(.indigo.opacity(0.75))
+                        TextField("补充要点...", text: keyPointDraftBinding(for: topic.id))
+                            .textFieldStyle(.roundedBorder)
+                            .font(.caption)
+                            .onSubmit { submitNewKeyPoint(for: topic.id) }
+                        Button("添加") {
+                            submitNewKeyPoint(for: topic.id)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .fixedSize()
+                        .disabled((newKeyPointDrafts[topic.id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                    .padding(.leading, 22)
+                    .padding(.top, 2)
+
+                    ForEach(Array(topic.openQuestions.enumerated()), id: \.offset) { qIdx, question in
+                        openQuestionRow(topicID: topic.id, questionIndex: qIdx, question: question)
+                    }
+                }
+                .padding(.top, 2)
+            }
+        }
+        .padding(11)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            Color(nsColor: .textBackgroundColor).opacity(0.65),
+            in: RoundedRectangle(cornerRadius: AxisTheme.innerCornerRadius, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: AxisTheme.innerCornerRadius, style: .continuous)
+                .strokeBorder(Color.indigo.opacity(0.16), lineWidth: 0.85)
+        )
+        .onHover { hovering in
+            if hovering {
+                hoveredTopicID = topic.id
+            } else if hoveredTopicID == topic.id {
+                hoveredTopicID = nil
+            }
+        }
+    }
+
+    private func topicKeyPointRow(topicID: UUID, index: Int, point: String) -> some View {
+        let target = KeyPointEditTarget(topicID: topicID, index: index)
+        let isEditing = editingKeyPoint == target
+        let isHovered = hoveredKeyPoint == target
+
+        return Group {
+            if isEditing {
+                VStack(alignment: .leading, spacing: 6) {
+                    TextField("编辑讨论要点", text: $editKeyPointDraft, axis: .vertical)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.callout)
+                        .lineLimit(1...4)
+                        .onSubmit { commitKeyPointEdit(topicID: topicID, index: index) }
+                    HStack(spacing: 6) {
+                        Spacer()
+                        Button("取消") {
+                            editingKeyPoint = nil
+                        }
+                        .controlSize(.mini)
+                        Button("保存") {
+                            commitKeyPointEdit(topicID: topicID, index: index)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.mini)
+                        .disabled(editKeyPointDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                }
+                .padding(8)
+                .background(
+                    Color(nsColor: .controlBackgroundColor),
+                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                )
+                .padding(.leading, 22)
+            } else {
+                HStack(alignment: .firstTextBaseline, spacing: 7) {
+                    Circle()
+                        .fill(Color.indigo.opacity(0.5))
+                        .frame(width: 4.5, height: 4.5)
+                        .offset(y: -2)
+                    Text(point)
+                        .font(.body)
+                        .lineSpacing(2)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            editingKeyPoint = target
+                            editKeyPointDraft = point
+                        }
+
+                    if isHovered {
+                        Button {
+                            editingKeyPoint = target
+                            editKeyPointDraft = point
+                        } label: {
+                            Image(systemName: "pencil")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .frame(width: 20, height: 20)
+                                .background(Color.primary.opacity(0.05), in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .help("编辑要点")
+
+                        Button {
+                            if editingKeyPoint == target {
+                                editingKeyPoint = nil
+                            }
+                            if hoveredKeyPoint == target {
+                                hoveredKeyPoint = nil
+                            }
+                            viewModel.deleteTopicKeyPoint(topicID: topicID, pointIndex: index)
+                        } label: {
+                            Image(systemName: "trash")
+                                .font(.caption2)
+                                .foregroundStyle(.red.opacity(0.85))
+                                .frame(width: 20, height: 20)
+                                .background(Color.red.opacity(0.08), in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .help("删除要点")
+                    }
+                }
+                .padding(.vertical, 3)
+                .padding(.horizontal, 6)
+                .background(
+                    isHovered ? Color.primary.opacity(0.04) : Color.clear,
+                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                )
+                .padding(.leading, 16)
+                .onHover { hovering in
+                    if hovering {
+                        hoveredKeyPoint = target
+                    } else if hoveredKeyPoint == target {
+                        hoveredKeyPoint = nil
+                    }
+                }
+            }
+        }
+    }
+
+    private func openQuestionRow(topicID: UUID, questionIndex: Int, question: String) -> some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(alignment: .center, spacing: 8) {
+                openQuestionLabel(question)
+                Spacer(minLength: 4)
+                openQuestionButtons(topicID: topicID, questionIndex: questionIndex)
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                openQuestionLabel(question)
+                HStack(spacing: 6) {
+                    Spacer(minLength: 0)
+                    openQuestionButtons(topicID: topicID, questionIndex: questionIndex)
+                }
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            Color.orange.opacity(0.09),
+            in: RoundedRectangle(cornerRadius: AxisTheme.innerCornerRadius, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: AxisTheme.innerCornerRadius, style: .continuous)
+                .strokeBorder(Color.orange.opacity(0.24), lineWidth: 0.8)
+        )
+        .padding(.leading, 22)
+    }
+
+    private func openQuestionLabel(_ question: String) -> some View {
+        HStack(alignment: .top, spacing: 6) {
+            Image(systemName: "questionmark.circle.fill")
+                .font(.caption)
+                .foregroundStyle(.orange)
+                .padding(.top, 2)
+            Text("待确认：\(question)")
+                .font(.callout)
+                .foregroundStyle(Color.orange)
+                .textSelection(.enabled)
+        }
+    }
+
+    private func openQuestionButtons(topicID: UUID, questionIndex: Int) -> some View {
+        HStack(spacing: 6) {
+            Button {
+                viewModel.convertOpenQuestionToActionItem(
+                    topicID: topicID,
+                    questionIndex: questionIndex,
+                    owner: "ME"
+                )
+            } label: {
+                Label("转为待办", systemImage: "arrow.right.circle")
+                    .font(.caption2.weight(.semibold))
+                    .lineLimit(1)
+                    .foregroundStyle(.blue)
+                    .padding(.horizontal, 7.5)
+                    .padding(.vertical, 3.5)
+                    .background(Color.blue.opacity(0.11), in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .fixedSize()
+            .help("转为行动待办并分配给 ME")
+
+            Button {
+                viewModel.dismissOpenQuestion(topicID: topicID, questionIndex: questionIndex)
+            } label: {
+                Label("已解决", systemImage: "checkmark.circle")
+                    .font(.caption2.weight(.semibold))
+                    .lineLimit(1)
+                    .foregroundStyle(.green)
+                    .padding(.horizontal, 7.5)
+                    .padding(.vertical, 3.5)
+                    .background(Color.green.opacity(0.11), in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .fixedSize()
+            .help("标记为已解决并从待确认列表移除")
         }
     }
 
@@ -1418,13 +2571,39 @@ struct MinutesAgentPaneView: View {
     // MARK: - Edit Helpers
 
     private func resetTransientStateForRecord() {
+        selectedSectionFilter = .all
+        selectedOwnerFilter = nil
+        isSummaryCopied = false
         isEditingSummary = false
-        editingActionItemID = nil
+        isAddingTag = false
+        newTagDraft = ""
+
+        hoveredDecisionID = nil
+        editingDecisionID = nil
+        editDecisionSummary = ""
+        editDecisionRationale = ""
         newDecisionSummary = ""
         newDecisionRationale = ""
+
+        hoveredActionItemID = nil
+        editingActionItemID = nil
+        editActionTitle = ""
+        editActionOwner = ""
+        editActionDue = ""
         newActionTitle = ""
         newActionOwner = "ME"
         newActionDue = ""
+
+        collapsedTopicIDs = []
+        hoveredTopicID = nil
+        editingTopicTitleID = nil
+        editTopicTitleDraft = ""
+        newTopicTitle = ""
+        hoveredKeyPoint = nil
+        editingKeyPoint = nil
+        editKeyPointDraft = ""
+        newKeyPointDrafts = [:]
+
         isMarkdownDraftDirty = false
         markdownSourceDraft = viewModel.renderPreviewMarkdown(for: record)
     }
@@ -1434,6 +2613,48 @@ struct MinutesAgentPaneView: View {
         isEditingSummary = false
     }
 
+    private func copySummaryToClipboard(_ summary: String) {
+        let trimmed = summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(trimmed, forType: .string)
+        isSummaryCopied = true
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(1.6))
+            isSummaryCopied = false
+        }
+    }
+
+    private func submitNewTag() {
+        let trimmed = newTagDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            viewModel.addMinutesTag(trimmed)
+        }
+        newTagDraft = ""
+        isAddingTag = false
+    }
+
+    private func beginEditingDecision(_ decision: DecisionItem) {
+        editingDecisionID = decision.id
+        editDecisionSummary = decision.summary
+        editDecisionRationale = decision.rationale ?? ""
+    }
+
+    private func commitDecisionEdit(_ decision: DecisionItem) {
+        let trimmedSummary = editDecisionSummary.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedSummary.isEmpty else {
+            editingDecisionID = nil
+            return
+        }
+        let trimmedRationale = editDecisionRationale.trimmingCharacters(in: .whitespacesAndNewlines)
+        viewModel.updateDecision(
+            decisionID: decision.id,
+            summary: trimmedSummary,
+            rationale: trimmedRationale.isEmpty ? nil : trimmedRationale
+        )
+        editingDecisionID = nil
+    }
+
     private func submitNewDecision() {
         let summary = newDecisionSummary.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !summary.isEmpty else { return }
@@ -1441,6 +2662,70 @@ struct MinutesAgentPaneView: View {
         viewModel.addDecision(summary: summary, rationale: rationale.isEmpty ? nil : rationale)
         newDecisionSummary = ""
         newDecisionRationale = ""
+    }
+
+    private func uniqueResolvedOwners(from items: [ActionItem]) -> [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        for item in items {
+            let resolved = record.resolvedSpeakerName(for: item.owner)
+            if seen.insert(resolved).inserted {
+                result.append(resolved)
+            }
+        }
+        return result
+    }
+
+    private func submitNewTopicSection() {
+        let trimmed = newTopicTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        viewModel.addTopicSection(title: trimmed)
+        newTopicTitle = ""
+    }
+
+    private func commitTopicTitleEdit(_ topic: TopicSection) {
+        let trimmed = editTopicTitleDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty && trimmed != topic.title {
+            viewModel.updateTopicTitle(topicID: topic.id, title: trimmed)
+        }
+        editingTopicTitleID = nil
+    }
+
+    private func deleteTopic(_ topicID: UUID) {
+        collapsedTopicIDs.remove(topicID)
+        newKeyPointDrafts.removeValue(forKey: topicID)
+        if editingTopicTitleID == topicID {
+            editingTopicTitleID = nil
+        }
+        if editingKeyPoint?.topicID == topicID {
+            editingKeyPoint = nil
+        }
+        if hoveredKeyPoint?.topicID == topicID {
+            hoveredKeyPoint = nil
+        }
+        viewModel.deleteTopicSection(topicID: topicID)
+    }
+
+    private func keyPointDraftBinding(for topicID: UUID) -> Binding<String> {
+        Binding(
+            get: { newKeyPointDrafts[topicID] ?? "" },
+            set: { newKeyPointDrafts[topicID] = $0 }
+        )
+    }
+
+    private func submitNewKeyPoint(for topicID: UUID) {
+        let trimmed = (newKeyPointDrafts[topicID] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        viewModel.addTopicKeyPoint(topicID: topicID, point: trimmed)
+        newKeyPointDrafts[topicID] = ""
+    }
+
+    private func commitKeyPointEdit(topicID: UUID, index: Int) {
+        let trimmed = editKeyPointDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            viewModel.updateTopicKeyPoint(topicID: topicID, pointIndex: index, newText: trimmed)
+        }
+        editingKeyPoint = nil
     }
 
     private func beginEditingActionItem(_ item: ActionItem) {

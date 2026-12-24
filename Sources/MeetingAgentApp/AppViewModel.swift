@@ -430,6 +430,7 @@ final class AppViewModel: ObservableObject {
     // MARK: - Task Control & Memory Management
 
     func triggerGenerateMinutes() {
+        inspectorTab = .minutes
         runPipelineTask { [weak self] in
             await self?.generateMinutesForSelectedMeeting()
         }
@@ -934,6 +935,7 @@ final class AppViewModel: ObservableObject {
                 var updated = self.meetings.first(where: { $0.id == targetID }) ?? initialRecord
                 updated.segments = segs
                 self.upsertMeetingInMemory(updated)
+                self.inspectorTab = .minutes
                 try await self.store?.save(updated)
                 await self.fluidAudioEngine.unload()
 
@@ -1128,6 +1130,7 @@ final class AppViewModel: ObservableObject {
         await runOrJoinPipelineTask { [weak self] in
             guard let self else { return }
             self.errorBanner = nil
+            self.inspectorTab = .minutes
             self.isBusy = true
             self.streamingMinutesPreview = ""
             self.statusMessage = "Agent 正在生成会议纪要..."
@@ -1178,6 +1181,7 @@ final class AppViewModel: ObservableObject {
                 }
 
                 self.upsertMeetingInMemory(updated)
+                self.inspectorTab = .minutes
                 try await self.store?.save(updated)
 
                 if let existingMD = updated.lastExportedMarkdownPath,
@@ -1486,6 +1490,173 @@ final class AppViewModel: ObservableObject {
         minutes.decisions.removeAll { $0.id == decisionID }
         record.minutes = minutes
         persistMeeting(record)
+    }
+
+    func updateDecision(decisionID: UUID, summary: String, rationale: String?) {
+        let cleanSummary = summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanSummary.isEmpty,
+              var record = selectedMeeting,
+              var minutes = record.minutes,
+              let idx = minutes.decisions.firstIndex(where: { $0.id == decisionID }) else { return }
+        let cleanRationale = rationale?.trimmingCharacters(in: .whitespacesAndNewlines)
+        minutes.decisions[idx].summary = cleanSummary
+        minutes.decisions[idx].rationale = (cleanRationale?.isEmpty == false) ? cleanRationale : nil
+        record.minutes = minutes
+        persistMeeting(record)
+    }
+
+    func promoteDecisionToActionItem(_ decision: DecisionItem) {
+        let cleanTitle = decision.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanTitle.isEmpty, var record = selectedMeeting else { return }
+        var minutes = record.minutes ?? MeetingMinutes(modelUsed: "手动编辑")
+        minutes.actionItems.append(ActionItem(title: cleanTitle, owner: "ME"))
+        record.minutes = minutes
+        persistMeeting(record)
+        showToast("已转为待办行动项")
+    }
+
+    func addMinutesTag(_ rawTag: String) {
+        let cleaned = rawTag
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .drop(while: { $0 == "#" })
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty, var record = selectedMeeting else { return }
+        var minutes = record.minutes ?? MeetingMinutes(modelUsed: "手动编辑")
+        guard !minutes.tags.contains(where: { $0.caseInsensitiveCompare(cleaned) == .orderedSame }) else { return }
+        minutes.tags.append(cleaned)
+        record.minutes = minutes
+        persistMeeting(record)
+    }
+
+    func removeMinutesTag(_ tag: String) {
+        guard var record = selectedMeeting, var minutes = record.minutes else { return }
+        minutes.tags.removeAll { $0 == tag }
+        if minutes.tags.isEmpty {
+            minutes.tags = ["meeting"]
+        }
+        record.minutes = minutes
+        persistMeeting(record)
+    }
+
+    func addTopicSection(title: String) {
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanTitle.isEmpty, var record = selectedMeeting else { return }
+        var minutes = record.minutes ?? MeetingMinutes(modelUsed: "手动编辑")
+        minutes.topics.append(TopicSection(title: cleanTitle))
+        record.minutes = minutes
+        persistMeeting(record)
+    }
+
+    func updateTopicTitle(topicID: UUID, title: String) {
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanTitle.isEmpty,
+              var record = selectedMeeting,
+              var minutes = record.minutes,
+              let idx = minutes.topics.firstIndex(where: { $0.id == topicID }),
+              minutes.topics[idx].title != cleanTitle else { return }
+        minutes.topics[idx].title = cleanTitle
+        record.minutes = minutes
+        persistMeeting(record)
+    }
+
+    func deleteTopicSection(topicID: UUID) {
+        guard var record = selectedMeeting, var minutes = record.minutes else { return }
+        minutes.topics.removeAll { $0.id == topicID }
+        record.minutes = minutes
+        persistMeeting(record)
+    }
+
+    func addTopicKeyPoint(topicID: UUID, point: String) {
+        let cleanPoint = point.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanPoint.isEmpty,
+              var record = selectedMeeting,
+              var minutes = record.minutes,
+              let idx = minutes.topics.firstIndex(where: { $0.id == topicID }) else { return }
+        minutes.topics[idx].keyPoints.append(cleanPoint)
+        record.minutes = minutes
+        persistMeeting(record)
+    }
+
+    func updateTopicKeyPoint(topicID: UUID, pointIndex: Int, newText: String) {
+        let cleanText = newText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanText.isEmpty,
+              var record = selectedMeeting,
+              var minutes = record.minutes,
+              let topicIdx = minutes.topics.firstIndex(where: { $0.id == topicID }),
+              minutes.topics[topicIdx].keyPoints.indices.contains(pointIndex),
+              minutes.topics[topicIdx].keyPoints[pointIndex] != cleanText else { return }
+        minutes.topics[topicIdx].keyPoints[pointIndex] = cleanText
+        record.minutes = minutes
+        persistMeeting(record)
+    }
+
+    func deleteTopicKeyPoint(topicID: UUID, pointIndex: Int) {
+        guard var record = selectedMeeting,
+              var minutes = record.minutes,
+              let topicIdx = minutes.topics.firstIndex(where: { $0.id == topicID }),
+              minutes.topics[topicIdx].keyPoints.indices.contains(pointIndex) else { return }
+        minutes.topics[topicIdx].keyPoints.remove(at: pointIndex)
+        record.minutes = minutes
+        persistMeeting(record)
+    }
+
+    func convertOpenQuestionToActionItem(topicID: UUID, questionIndex: Int, owner: String = "ME") {
+        guard var record = selectedMeeting,
+              var minutes = record.minutes,
+              let topicIdx = minutes.topics.firstIndex(where: { $0.id == topicID }),
+              minutes.topics[topicIdx].openQuestions.indices.contains(questionIndex) else { return }
+        let questionText = minutes.topics[topicIdx].openQuestions.remove(at: questionIndex)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanOwner = owner.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !questionText.isEmpty {
+            minutes.actionItems.append(
+                ActionItem(
+                    title: questionText,
+                    owner: cleanOwner.isEmpty ? "ME" : cleanOwner
+                )
+            )
+        }
+        record.minutes = minutes
+        persistMeeting(record)
+        showToast("已将待确认问题转为行动项")
+    }
+
+    func dismissOpenQuestion(topicID: UUID, questionIndex: Int) {
+        guard var record = selectedMeeting,
+              var minutes = record.minutes,
+              let topicIdx = minutes.topics.firstIndex(where: { $0.id == topicID }),
+              minutes.topics[topicIdx].openQuestions.indices.contains(questionIndex) else { return }
+        minutes.topics[topicIdx].openQuestions.remove(at: questionIndex)
+        record.minutes = minutes
+        persistMeeting(record)
+        showToast("已归档该待确认问题")
+    }
+
+    func syncSingleActionItemToReminders(_ item: ActionItem) async {
+        guard let record = selectedMeeting, let orchestrator else { return }
+        let proposal = AgentToolProposal(
+            kind: .createReminder,
+            title: "[\(record.resolvedSpeakerName(for: item.owner))] \(item.title)",
+            detail: "来源会议：\(record.title)",
+            dueDateISO: item.dueDateText
+        )
+        let executed = await orchestrator.approveAndExecute(
+            proposal: proposal,
+            record: record,
+            settings: settings
+        )
+        if executed.status == .approved {
+            var latestRecord = meetings.first(where: { $0.id == record.id }) ?? record
+            if var minutes = latestRecord.minutes,
+               let idx = minutes.actionItems.firstIndex(where: { $0.id == item.id }) {
+                minutes.actionItems[idx].exportedToReminders = true
+                latestRecord.minutes = minutes
+                persistMeeting(latestRecord)
+            }
+            showToast(executed.resultMessage ?? "已写入系统提醒事项")
+        } else {
+            errorBanner = executed.resultMessage ?? "写入系统提醒事项失败"
+        }
     }
 
     func addActionItem(title: String, owner: String, dueDateText: String?) {

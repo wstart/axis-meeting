@@ -329,7 +329,11 @@ public struct CompatibleAPILLMEngine: LLMEngine, Sendable {
 
             let effectiveMaxTokens: Int
             if enableThinking && includeThinkingControl {
-                effectiveMaxTokens = max(request.maxTokens >= 500 ? max(request.maxTokens * 2, 4096) : request.maxTokens, 1536)
+                if request.maxTokens >= 1800 {
+                    effectiveMaxTokens = max(request.maxTokens * 2, 6144)
+                } else {
+                    effectiveMaxTokens = max(request.maxTokens >= 500 ? max(request.maxTokens * 2, 4096) : request.maxTokens, 1536)
+                }
             } else {
                 effectiveMaxTokens = request.maxTokens
             }
@@ -358,10 +362,15 @@ public struct CompatibleAPILLMEngine: LLMEngine, Sendable {
             return payload
 
         case .anthropicCompatible:
-            let budgetTokens = max(1024, min(4096, request.maxTokens))
+            let budgetTokens = max(1024, min(2048, request.maxTokens))
             let effectiveMaxTokens: Int
             if enableThinking && includeThinkingControl {
-                let baseExpanded = request.maxTokens >= 500 ? max(request.maxTokens * 2, 4096) : request.maxTokens
+                let baseExpanded: Int
+                if request.maxTokens >= 1800 {
+                    baseExpanded = max(request.maxTokens * 2, 6144)
+                } else {
+                    baseExpanded = request.maxTokens >= 500 ? max(request.maxTokens * 2, 4096) : request.maxTokens
+                }
                 effectiveMaxTokens = max(baseExpanded, budgetTokens + 512)
             } else {
                 effectiveMaxTokens = request.maxTokens
@@ -510,7 +519,13 @@ public struct CompatibleAPILLMEngine: LLMEngine, Sendable {
             }
         }
 
-        return accumulated.isEmpty ? thinkingAccumulated : accumulated
+        if !accumulated.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return accumulated
+        }
+        if !thinkingAccumulated.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return "<think>\(thinkingAccumulated)</think>"
+        }
+        return accumulated
     }
 
     // MARK: - Static JSON / SSE Parsers (便于纯离线单元测试覆盖)
@@ -534,7 +549,11 @@ public struct CompatibleAPILLMEngine: LLMEngine, Sendable {
             if !primary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 return primary
             }
-            return decoded.choices?.first?.message?.reasoning_content ?? primary
+            if let reasoning = decoded.choices?.first?.message?.reasoning_content,
+               !reasoning.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return "<think>\(reasoning)</think>"
+            }
+            return primary
 
         case .anthropicCompatible:
             struct ContentBlock: Decodable {
@@ -556,7 +575,11 @@ public struct CompatibleAPILLMEngine: LLMEngine, Sendable {
             if !joined.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 return joined
             }
-            return (decoded.content ?? []).compactMap(\.thinking).joined()
+            let thinking = (decoded.content ?? []).compactMap(\.thinking).joined()
+            if !thinking.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return "<think>\(thinking)</think>"
+            }
+            return joined
         }
     }
 

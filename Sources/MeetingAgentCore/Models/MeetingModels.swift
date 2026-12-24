@@ -250,25 +250,43 @@ public struct MeetingMinutes: Codable, Sendable, Equatable {
         self = self.normalizedLatestFormat()
     }
 
-    /// 历史纪要自愈与最新格式标准化：还原错塞进 `oneLineSummary` 的未解析 JSON，并清洗所有占位废词
+    /// 历史纪要自愈与最新格式标准化：还原错塞进 `oneLineSummary` 的未解析 JSON 或大段 Markdown/长文本，并清洗所有占位废词
     public func normalizedLatestFormat() -> MeetingMinutes {
         var candidate = self
         let trimmedSummary = oneLineSummary.trimmingCharacters(in: .whitespacesAndNewlines)
         let strippedSummary = MeetingPromptBuilder.stripThinkingAndCodeFence(trimmedSummary)
-        let looksLikeEmbeddedJSON = (trimmedSummary.hasPrefix("{") || strippedSummary.hasPrefix("{"))
-            && (trimmedSummary.contains("\"oneLineSummary\"")
-                || trimmedSummary.contains("\"decisions\"")
-                || trimmedSummary.contains("\"actionItems\""))
 
-        if looksLikeEmbeddedJSON && decisions.isEmpty && actionItems.isEmpty && topics.isEmpty {
+        let embeddedJSONKeys = [
+            "\"oneLineSummary\"", "\"one_line_summary\"", "\"summary\"",
+            "\"decisions\"", "\"actionItems\"", "\"action_items\"",
+            "\"topics\"", "\"suggestedTitle\"", "\"suggested_title\"", "\"tags\""
+        ]
+        let hasJSONBraces = (trimmedSummary.contains("{") && trimmedSummary.contains("}"))
+            || (strippedSummary.contains("{") && strippedSummary.contains("}"))
+        let looksLikeEmbeddedJSON = hasJSONBraces && embeddedJSONKeys.contains {
+            trimmedSummary.contains($0) || strippedSummary.contains($0)
+        }
+
+        let markdownMarkers = ["\n#", "\n- ", "\n* ", "\n1.", "\n• ", "**", "【"]
+        let startsWithMarkdown = trimmedSummary.hasPrefix("# ")
+            || trimmedSummary.hasPrefix("- ")
+            || trimmedSummary.hasPrefix("* ")
+            || trimmedSummary.hasPrefix("• ")
+            || trimmedSummary.range(of: #"^\d+[.、]\s+"#, options: .regularExpression) != nil
+        let looksLikeStructuredOrLongText = startsWithMarkdown
+            || markdownMarkers.contains(where: { trimmedSummary.contains($0) })
+            || trimmedSummary.count > 140
+
+        if decisions.isEmpty && actionItems.isEmpty && topics.isEmpty && (looksLikeEmbeddedJSON || looksLikeStructuredOrLongText) {
             let reparsed = MeetingPromptBuilder.parseMinutesJSON(trimmedSummary, modelUsed: modelUsed)
+            let mergedTags = (reparsed.tags == ["meeting"] && tags != ["meeting"] && !tags.isEmpty) ? tags : reparsed.tags
             candidate = MeetingMinutes(
                 suggestedTitle: reparsed.suggestedTitle ?? suggestedTitle,
                 oneLineSummary: reparsed.oneLineSummary,
                 decisions: reparsed.decisions,
                 actionItems: reparsed.actionItems,
                 topics: reparsed.topics,
-                tags: reparsed.tags,
+                tags: mergedTags,
                 relatedMeetingTitles: relatedMeetingTitles,
                 generatedAt: generatedAt,
                 modelUsed: modelUsed

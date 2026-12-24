@@ -74,9 +74,11 @@ fi
 
 echo "[3/4] 移除 Gatekeeper 隔离标记并校验签名..."
 if [[ -w "$TARGET_APP" ]]; then
+  chmod -R u+w "$TARGET_APP" 2>/dev/null || true
   xattr -cr "$TARGET_APP"
   codesign --verify --deep --strict "$TARGET_APP" 2>/dev/null || codesign --force --deep --sign - "$TARGET_APP"
 else
+  sudo chmod -R u+w "$TARGET_APP" 2>/dev/null || true
   sudo xattr -cr "$TARGET_APP"
   sudo codesign --verify --deep --strict "$TARGET_APP" 2>/dev/null || sudo codesign --force --deep --sign - "$TARGET_APP"
 fi

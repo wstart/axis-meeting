@@ -235,13 +235,15 @@ private actor MockLLMEngine: LLMEngine {
 
     // 构造一段较长逐字稿触发 Map-Reduce（mock 上下文设为 1800 字符）
     let longLine = String(repeating: "讨论离线会议纪要细节与测试方案。", count: 40)
-    let segments = (0..<6).map { i in
-        TranscriptSegment(
+    let segments: [TranscriptSegment] = (0..<6).map { (i: Int) -> TranscriptSegment in
+        let speaker = (i % 2 == 0) ? "ME" : "Speaker 1"
+        let trackSource: AudioTrackSource = (i % 2 == 0) ? .microphone : .systemAudio
+        return TranscriptSegment(
             startTime: TimeInterval(i * 20),
             endTime: TimeInterval(i * 20 + 18),
-            speakerID: i % 2 == 0 ? "ME" : "Speaker 1",
+            speakerID: speaker,
             text: longLine,
-            source: i % 2 == 0 ? .microphone : .systemAudio
+            source: trackSource
         )
     }
     let current = MeetingRecord(title: "离线会议方案终审", duration: 120, segments: segments)
@@ -631,7 +633,7 @@ private actor MockLLMEngine: LLMEngine {
 
     // 4) 品牌与旧版 JSON 配置向后兼容解码验证
     #expect(MeetingAgentCoreVersion.appName == "axis-meeting")
-    #expect(MeetingAgentCoreVersion.current == "1.0.2")
+    #expect(MeetingAgentCoreVersion.current == "1.0.3")
 
     let legacySettingsJSON = """
     {"llmBackend":"anthropic_api","apiBaseURL":"http://127.0.0.1:1234","apiModelName":"axis_model"}
@@ -698,4 +700,182 @@ private actor MockLLMEngine: LLMEngine {
     #expect(healed.actionItems.count == 1)
     #expect(healed.actionItems.first?.title == "确认会议记录完成")
     #expect(healed.actionItems.first?.owner == "用户")
+}
+
+// MARK: - 11. v1.0.3 Multi-Format Parsing, Streaming Preview & Self-Healing Regression Tests
+
+@Test func v103ParseMinutesHandlesWrappedAliasJSONStringArraysAndRawNewlines() {
+    let raw = """
+    {
+      "minutes": {
+        "suggested_title": "版本联调
+    推进会",
+        "executive_summary": "明确周五前完成联调并启动发版打包。",
+        "tags": "联调, 发版",
+        "decisions": [
+          {"decision": "联调周五前完成", "reason": "发版节点"},
+          "保持现有接口协议不变"
+        ],
+        "actionItems": [
+          {"task": "完成联调", "assignee": "张工", "deadline": "周五"},
+          "@李工 准备回归用例 📅 周四"
+        ],
+        "key_points": [
+          "后端接口已完成冻结",
+          "客户端重点验证离线场景"
+        ],
+        "open_questions": [
+          "灰度放量比例是否调整？"
+        ]
+      }
+    }
+    """
+
+    let parsed = MeetingPromptBuilder.parseMinutesJSON(raw, modelUsed: "MockOfflineLLM")
+    #expect(parsed.suggestedTitle == "版本联调\n推进会")
+    #expect(parsed.oneLineSummary == "明确周五前完成联调并启动发版打包。")
+    #expect(!parsed.oneLineSummary.hasPrefix("{"))
+    #expect(parsed.tags == ["联调", "发版"])
+    #expect(parsed.decisions.count == 2)
+    #expect(parsed.decisions[0].summary == "联调周五前完成")
+    #expect(parsed.decisions[0].rationale == "发版节点")
+    #expect(parsed.decisions[1].summary == "保持现有接口协议不变")
+    #expect(parsed.actionItems.count == 2)
+    #expect(parsed.actionItems[0].title == "完成联调")
+    #expect(parsed.actionItems[0].owner == "张工")
+    #expect(parsed.actionItems[0].dueDateText == "周五")
+    #expect(parsed.actionItems[1].title == "准备回归用例")
+    #expect(parsed.actionItems[1].owner == "李工")
+    #expect(parsed.actionItems[1].dueDateText == "周四")
+    #expect(parsed.topics.count == 1)
+    #expect(parsed.topics[0].keyPoints == ["后端接口已完成冻结", "客户端重点验证离线场景"])
+    #expect(parsed.topics[0].openQuestions == ["灰度放量比例是否调整？"])
+}
+
+@Test func v103UnclosedThinkingBlocksNeverLeakEnglishDraftIntoSummary() {
+    let unclosedThinkWithJSON = """
+    <think>
+    Thinking in English: first I should summarize the decision and action items...
+    {
+      "oneLineSummary": "完成核心解析模块改造。",
+      "decisions": ["统一走容错解析管线"],
+      "actionItems": [],
+      "topics": []
+    }
+    """
+    let parsedWithJSON = MeetingPromptBuilder.parseMinutesJSON(unclosedThinkWithJSON, modelUsed: "MockOfflineLLM")
+    #expect(parsedWithJSON.oneLineSummary == "完成核心解析模块改造。")
+    #expect(!parsedWithJSON.oneLineSummary.contains("Thinking in English"))
+    #expect(parsedWithJSON.decisions.count == 1)
+    #expect(parsedWithJSON.decisions[0].summary == "统一走容错解析管线")
+
+    let pureUnclosedThink = "<think>Thinking in English about meeting details without closing tag or JSON output."
+    let parsedPureThink = MeetingPromptBuilder.parseMinutesJSON(pureUnclosedThink, modelUsed: "MockOfflineLLM")
+    #expect(!parsedPureThink.oneLineSummary.contains("Thinking in English"))
+    #expect(parsedPureThink.oneLineSummary == "（模型未返回有效内容）")
+}
+
+@Test func v103MarkdownAndPlainParagraphFallbackClassifyIntoStructuredMinutes() {
+    let markdownReply = """
+    **一句话结论**：确定周五发版
+    ## 核心决策
+    - 采用新可视化看板
+    ## 行动项
+    - [ ] @张工 完成打包测试 📅 本周五
+    ## 待确认问题
+    - 是否需要兼容旧配置？
+    """
+    let mdParsed = MeetingPromptBuilder.parseMinutesJSON(markdownReply, modelUsed: "MockOfflineLLM")
+    #expect(mdParsed.oneLineSummary == "确定周五发版")
+    #expect(mdParsed.decisions.count == 1)
+    #expect(mdParsed.decisions[0].summary == "采用新可视化看板")
+    #expect(mdParsed.actionItems.count == 1)
+    #expect(mdParsed.actionItems[0].title == "完成打包测试")
+    #expect(mdParsed.actionItems[0].owner == "张工")
+    #expect(mdParsed.actionItems[0].dueDateText == "本周五")
+    #expect(mdParsed.actionItems[0].isCompleted == false)
+    #expect(mdParsed.topics.count == 1)
+    #expect(mdParsed.topics[0].openQuestions == ["是否需要兼容旧配置？"])
+
+    let plainParagraph = "本周确认推进 v1.0.3 发版。所有离线测试已补齐！下周继续跟进性能监控。"
+    let plainParsed = MeetingPromptBuilder.parseMinutesJSON(plainParagraph, modelUsed: "MockOfflineLLM")
+    #expect(plainParsed.oneLineSummary == "本周确认推进 v1.0.3 发版。")
+    #expect(plainParsed.topics.count == 1)
+    #expect(plainParsed.topics[0].title == "核心要点梳理")
+    #expect(plainParsed.topics[0].keyPoints == ["所有离线测试已补齐！", "下周继续跟进性能监控。"])
+}
+
+@Test func v103StreamingPreviewInspectsThinkingTitleSummaryAndCounts() {
+    let thinkingPhase = "<think>\n正在梳理参会人观点与决策"
+    let thinkingSnapshot = MeetingPromptBuilder.inspectStreamingPreview(thinkingPhase)
+    #expect(thinkingSnapshot.isThinking == true)
+    #expect(thinkingSnapshot.suggestedTitle == nil)
+    #expect(thinkingSnapshot.partialSummary == nil)
+    #expect(thinkingSnapshot.decisionsCount == 0)
+    #expect(thinkingSnapshot.actionItemsCount == 0)
+    #expect(thinkingSnapshot.topicsCount == 0)
+
+    let partialJSONPhase = """
+    <think>分析完成</think>
+    ```json
+    {
+      "suggestedTitle": "v1.0.3 发布评审会",
+      "oneLineSummary": "确定本周五发布并上线流式看板",
+      "decisions": [
+        {"summary": "采用流式提炼看板", "rationale": "避免暴露原始 JSON"},
+        {"summary": "支持 4 宫格筛选"}
+      ],
+      "actionItems": [
+        {"title": "完成回归测试", "owner": "QA"}
+      ],
+      "topics": [
+        {"title": "交互改造", "keyPoints": ["全量原地交互"]
+    """
+    let partialSnapshot = MeetingPromptBuilder.inspectStreamingPreview(partialJSONPhase)
+    #expect(partialSnapshot.isThinking == false)
+    #expect(partialSnapshot.suggestedTitle == "v1.0.3 发布评审会")
+    #expect(partialSnapshot.partialSummary == "确定本周五发布并上线流式看板")
+    #expect(partialSnapshot.decisionsCount == 2)
+    #expect(partialSnapshot.actionItemsCount == 1)
+    #expect(partialSnapshot.topicsCount == 1)
+}
+
+@Test func v103NormalizedLatestFormatSelfHealsMarkdownAndAliasJSONInSummary() {
+    let legacyMarkdownMinutes = MeetingMinutes(
+        oneLineSummary: """
+        **核心结论**：完成看板重构
+        ## 核心决策
+        - 启用 4 宫格交互筛选
+        ## 行动项
+        - [ ] @王工 验证原地编辑 📅 周五
+        """,
+        modelUsed: "LegacyModel"
+    )
+    let healedMarkdown = legacyMarkdownMinutes.normalizedLatestFormat()
+    #expect(healedMarkdown.oneLineSummary == "完成看板重构")
+    #expect(healedMarkdown.decisions.count == 1)
+    #expect(healedMarkdown.decisions[0].summary == "启用 4 宫格交互筛选")
+    #expect(healedMarkdown.actionItems.count == 1)
+    #expect(healedMarkdown.actionItems[0].title == "验证原地编辑")
+    #expect(healedMarkdown.actionItems[0].owner == "王工")
+    #expect(healedMarkdown.actionItems[0].dueDateText == "周五")
+
+    let legacyAliasJSONMinutes = MeetingMinutes(
+        oneLineSummary: """
+        {"minutes":{"suggested_title":"历史纪要修复","summary":"还原别名 JSON 结构","decisions":[{"decision":"统一数据结构"}],"tasks":[{"task":"迁移历史库","assignee":"陈工","deadline":"明天"}],"key_points":["兼容旧字段"]}}
+        """,
+        modelUsed: "LegacyModel"
+    )
+    let healedAliasJSON = legacyAliasJSONMinutes.normalizedLatestFormat()
+    #expect(healedAliasJSON.suggestedTitle == "历史纪要修复")
+    #expect(healedAliasJSON.oneLineSummary == "还原别名 JSON 结构")
+    #expect(!healedAliasJSON.oneLineSummary.hasPrefix("{"))
+    #expect(healedAliasJSON.decisions.count == 1)
+    #expect(healedAliasJSON.decisions[0].summary == "统一数据结构")
+    #expect(healedAliasJSON.actionItems.count == 1)
+    #expect(healedAliasJSON.actionItems[0].title == "迁移历史库")
+    #expect(healedAliasJSON.actionItems[0].owner == "陈工")
+    #expect(healedAliasJSON.actionItems[0].dueDateText == "明天")
+    #expect(healedAliasJSON.topics.count == 1)
+    #expect(healedAliasJSON.topics[0].keyPoints == ["兼容旧字段"])
 }
